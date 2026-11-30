@@ -100,8 +100,21 @@ def main():
             _, offset = line.strip().split("\t")
             offsets.append(int(offset))
 
+    rec_file_size = os.path.getsize(args.rec_path)
+
     with open(args.rec_path, "rb") as f_rec:
-        total_available = read_record_header_label(f_rec, offsets[0]) - 1
+        # 1. Try reading total images from record 0 header label
+        header_val = read_record_header_label(f_rec, offsets[0]) - 1
+
+        # 2. Fallback: infer from property file (total_records - 1 header - num_classes identity records)
+        prop_path = os.path.join(os.path.dirname(args.rec_path), "property")
+        if header_val <= 0 and os.path.exists(prop_path):
+            with open(prop_path, "r") as f_prop:
+                num_total_classes = int(f_prop.read().strip().split(",")[0])
+            header_val = len(offsets) - 1 - num_total_classes
+
+        # 3. Final fallback: use all records after record 0
+        total_available = header_val if header_val > 0 else (len(offsets) - 1)
 
         if args.num_classes is not None:
             target_images = 0
@@ -128,9 +141,13 @@ def main():
         if target_images <= 0:
             raise ValueError("No images selected for extraction.")
 
-        # Byte range in the original .rec: from offsets[1] to offsets[target_images + 1]
+        # Byte range in the original .rec: from offsets[1] to offsets[target_images + 1] (or EOF)
         start_byte = offsets[1]
-        end_byte = offsets[target_images + 1]
+        end_byte = (
+            offsets[target_images + 1]
+            if (target_images + 1) < len(offsets)
+            else rec_file_size
+        )
         data_size = end_byte - start_byte
 
         out_rec = os.path.join(args.out_dir, "train.rec")

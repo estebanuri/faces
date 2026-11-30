@@ -10,7 +10,7 @@ def parse_args():
         "/scratch", os.environ.get("USER", "user"), "faces/datasets/faces_emore"
     )
     parser = argparse.ArgumentParser(
-        description="Extract a subset from a RecordIO dataset (train.rec + train.idx)."
+        description="Extract an InsightFace-equivalent subset from a RecordIO dataset."
     )
     parser.add_argument(
         "--rec-path",
@@ -48,44 +48,48 @@ def parse_args():
     return parser.parse_args()
 
 
-def read_record_header_label(f, offset):
+def read_raw_record(f, offset, next_offset):
     f.seek(offset)
-    _, lrecord = struct.unpack("II", f.read(8))
-    length = lrecord & ((1 << 29) - 1)
+    return f.read(next_offset - offset)
+
+
+def parse_ir_header(raw_record):
+    """Unpack MXNet RecordIO header + IRHeader (flag, label, id, id2)."""
+    _, lrecord = struct.unpack("II", raw_record[:8])
     cflag = (lrecord >> 29) & 7
-    data = f.read(length)
-    while cflag != 0:
-        # Align to 4-byte boundary
-        pad = (4 - (length % 4)) % 4
-        if pad:
-            f.read(pad)
-        _, lrecord = struct.unpack("II", f.read(8))
-        length = lrecord & ((1 << 29) - 1)
-        cflag = (lrecord >> 29) & 7
-        data += f.read(length)
-    _, label = struct.unpack("If", data[:8])
-    return int(label)
+    # First chunk starts at byte 8; IRHeader is 24 bytes: flag(I), label(f), id(Q), id2(Q)
+    if cflag == 0:
+        flag, label, img_id, img_id2 = struct.unpack("IfQQ", raw_record[8:32])
+    else:
+        # Handle multi-part records if any
+        pos = 0
+        payload = bytearray()
+        while pos < len(raw_record):
+            _, lrec = struct.unpack("II", raw_record[pos : pos + 8])
+            length = lrec & ((1 << 29) - 1)
+            cf = (lrec >> 29) & 7
+            payload.extend(raw_record[pos + 8 : pos + 8 + length])
+            pad = (4 - (length % 4)) % 4
+            pos += 8 + length + pad
+            if cf == 0:
+                break
+        flag, label, img_id, img_id2 = struct.unpack("IfQQ", payload[:24])
+    return flag, label, img_id, img_id2
 
 
-def build_header_record(num_extracted_images):
-    """Build an InsightFace-compatible record 0 header where label = num_images + 1."""
-    flag = 0
-    label = float(num_extracted_images + 1)
-    img_id = 0
-    img_id2 = 0
-    payload = struct.pack("IfQQ", flag, label, img_id, img_id2)
+def pack_ir_record(flag, label, img_id, img_id2, body=b""):
+    """Pack a standard single-chunk MXNet RecordIO record."""
+    payload = struct.pack("IfQQ", flag, float(label), int(img_id), int(img_id2)) + body
     magic = 0xCED7230A
     lrecord = len(payload)  # cflag = 0
-    return struct.pack("II", magic, lrecord) + payload
+    pad = (4 - (lrecord % 4)) % 4
+    return struct.pack("II", magic, lrecord) + payload + (b"\x00" * pad)
 
 
 def main():
     args = parse_args()
 
-    idx_path = args.idx_path
-    if idx_path is None:
-        idx_path = os.path.splitext(args.rec_path)[0] + ".idx"
-
+    idx_path = args.idx_path or (os.path.splitext(args.rec_path)[0] + ".idx")
     if not os.path.exists(args.rec_path):
         raise FileNotFoundError(f"Source .rec file not found: {args.rec_path}")
     if not os.path.exists(idx_path):
@@ -101,70 +105,85 @@ def main():
             offsets.append(int(offset))
 
     rec_file_size = os.path.getsize(args.rec_path)
+    offsets_with_eof = offsets + [rec_file_size]
 
     with open(args.rec_path, "rb") as f_rec:
-        # 1. Try reading total images from record 0 header label
-        header_val = read_record_header_label(f_rec, offsets[0]) - 1
+        # Inspect record 0 and property file to find true image count
+        rec0_raw = read_raw_record(f_rec, offsets_with_eof[0], offsets_with_eof[1])
+        flag0, label0, id0, id2_0 = parse_ir_header(rec0_raw)
 
-        # 2. Fallback: infer from property file (total_records - 1 header - num_classes identity records)
         prop_path = os.path.join(os.path.dirname(args.rec_path), "property")
-        if header_val <= 0 and os.path.exists(prop_path):
+        if int(label0) > 1:
+            total_available = int(label0) - 1
+        elif os.path.exists(prop_path):
             with open(prop_path, "r") as f_prop:
-                num_total_classes = int(f_prop.read().strip().split(",")[0])
-            header_val = len(offsets) - 1 - num_total_classes
+                total_orig_classes = int(f_prop.read().strip().split(",")[0])
+            total_available = len(offsets) - 1 - total_orig_classes
+        else:
+            total_available = len(offsets) - 1
 
-        # 3. Final fallback: use all records after record 0
-        total_available = header_val if header_val > 0 else (len(offsets) - 1)
-
+        # Track [start_idx, end_idx] per class (1-based, inclusive start, exclusive end)
+        class_ranges = {}
         if args.num_classes is not None:
             target_images = 0
-            seen_classes = set()
-            pbar_scan = tqdm(total=args.num_classes, desc="Scanning classes", unit="cls")
+            pbar = tqdm(total=args.num_classes, desc="Scanning classes", unit="cls")
             for i in range(1, total_available + 1):
-                lbl = read_record_header_label(f_rec, offsets[i])
-                if lbl not in seen_classes:
-                    if len(seen_classes) >= args.num_classes:
+                raw = read_raw_record(f_rec, offsets_with_eof[i], offsets_with_eof[i + 1])
+                _, lbl_f, _, _ = parse_ir_header(raw)
+                lbl = int(lbl_f)
+                if lbl not in class_ranges:
+                    if len(class_ranges) >= args.num_classes:
                         break
-                    seen_classes.add(lbl)
-                    pbar_scan.update(1)
+                    class_ranges[lbl] = [i, i + 1]
+                    pbar.update(1)
+                else:
+                    class_ranges[lbl][1] = i + 1
                 target_images = i
-            pbar_scan.close()
-            num_classes_out = len(seen_classes)
+            pbar.close()
         else:
             target_images = min(args.num_images, total_available)
-            seen_classes = {
-                read_record_header_label(f_rec, offsets[i])
-                for i in tqdm(range(1, target_images + 1), desc="Counting classes", unit="img")
-            }
-            num_classes_out = len(seen_classes)
+            for i in tqdm(range(1, target_images + 1), desc="Scanning images", unit="img"):
+                raw = read_raw_record(f_rec, offsets_with_eof[i], offsets_with_eof[i + 1])
+                _, lbl_f, _, _ = parse_ir_header(raw)
+                lbl = int(lbl_f)
+                if lbl not in class_ranges:
+                    class_ranges[lbl] = [i, i + 1]
+                else:
+                    class_ranges[lbl][1] = i + 1
 
         if target_images <= 0:
             raise ValueError("No images selected for extraction.")
 
-        # Byte range in the original .rec: from offsets[1] to offsets[target_images + 1] (or EOF)
+        num_classes_out = len(class_ranges)
+
+        # Build equivalent Record 0: preserve original structure, updating bounds
+        new_label0 = float(target_images + 1) if int(label0) > 1 else label0
+        new_id0 = (target_images + 1 + num_classes_out) if id0 > 0 else id0
+        new_rec0 = pack_ir_record(flag0, new_label0, new_id0, id2_0)
+
+        # Build trailing identity metadata records (records target_images+1 .. target_images+num_classes_out)
+        identity_records = []
+        for cls_id in sorted(class_ranges.keys()):
+            s_idx, e_idx = class_ranges[cls_id]
+            # InsightFace stores identity range in id (start_idx) and id2 (end_idx)
+            identity_records.append(pack_ir_record(0, float(cls_id), s_idx, e_idx))
+
         start_byte = offsets[1]
-        end_byte = (
-            offsets[target_images + 1]
-            if (target_images + 1) < len(offsets)
-            else rec_file_size
-        )
+        end_byte = offsets_with_eof[target_images + 1]
         data_size = end_byte - start_byte
 
         out_rec = os.path.join(args.out_dir, "train.rec")
         out_idx = os.path.join(args.out_dir, "train.idx")
         out_prop = os.path.join(args.out_dir, "property")
 
-        new_header = build_header_record(target_images)
-        header_len = len(new_header)
-
-        print(f"Extracting {target_images} images ({num_classes_out} classes) -> {out_rec}")
+        print(f"Writing {out_rec} ({target_images} images, {num_classes_out} classes)...")
         with open(out_rec, "wb") as f_out, tqdm(
-            total=data_size, desc="Writing train.rec", unit="B", unit_scale=True, unit_divisor=1024
+            total=data_size, desc="Copying images", unit="B", unit_scale=True, unit_divisor=1024
         ) as pbar_write:
-            f_out.write(new_header)
+            f_out.write(new_rec0)
             f_rec.seek(start_byte)
             remaining = data_size
-            chunk_size = 4 * 1024 * 1024  # 4 MB chunks for smooth progress bar updates
+            chunk_size = 4 * 1024 * 1024
             while remaining > 0:
                 chunk = f_rec.read(min(chunk_size, remaining))
                 if not chunk:
@@ -174,14 +193,22 @@ def main():
                 remaining -= written
                 pbar_write.update(written)
 
-    # Recompute offsets in train.idx accounting for the new header length
+            # Append trailing identity metadata records just like the original
+            meta_offsets = []
+            for meta_rec in identity_records:
+                meta_offsets.append(f_out.tell())
+                f_out.write(meta_rec)
+
+    # Write full train.idx (record 0 + images + identity metadata records)
+    rec0_len = len(new_rec0)
     with open(out_idx, "w") as f_idx:
         f_idx.write("0\t0\n")
         for i in range(1, target_images + 1):
-            adjusted_offset = (offsets[i] - start_byte) + header_len
+            adjusted_offset = (offsets[i] - start_byte) + rec0_len
             f_idx.write(f"{i}\t{adjusted_offset}\n")
+        for idx_offset, m_off in enumerate(meta_offsets, start=target_images + 1):
+            f_idx.write(f"{idx_offset}\t{m_off}\n")
 
-    # Write updated property file
     with open(out_prop, "w") as f_prop:
         f_prop.write(f"{num_classes_out},112,112\n")
 

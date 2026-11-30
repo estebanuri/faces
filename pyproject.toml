@@ -1,9 +1,25 @@
 [project]
 name = "faces"
 version = "0.1.0"
-description = "Add your description here"
+description = "Reusable dataset reading and manipulation package for MS1M-ArcFace RecordIO and validation benchmarks"
 readme = "README.md"
 requires-python = ">=3.12"
 dependencies = [
+    "torch>=2.0.0",
+    "torchvision>=0.15.0",
+    "pillow>=9.0.0",
+    "numpy>=1.22.0",
     "tqdm>=4.70.1",
 ]
+
+[build-system]
+requires = ["setuptools>=61.0.0"]
+build-backend = "setuptools.build_meta"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["faces_data*"]
+
+[project.scripts]
+extract-rec = "faces_data.cli:main"
+

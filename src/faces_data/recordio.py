@@ -1,0 +1,205 @@
+"""Low-level RecordIO binary parser, packer, IndexedRecordReader, and IndexedRecordWriter."""
+
+import os
+import struct
+from dataclasses import dataclass
+from typing import BinaryIO, List, Tuple
+
+
+@dataclass
+class IRHeader:
+    """InsightFace RecordIO IRHeader structure."""
+    flag: int
+    label: float
+    id: int
+    id2: int
+
+
+def parse_ir_header(raw_record: bytes) -> IRHeader:
+    """Unpack MXNet RecordIO header + IRHeader (flag, label, id, id2)."""
+    if len(raw_record) < 8:
+        raise ValueError(f"Raw record too short: {len(raw_record)} bytes")
+
+    _, lrecord = struct.unpack("II", raw_record[:8])
+    cflag = (lrecord >> 29) & 7
+
+    if cflag == 0:
+        if len(raw_record) < 32:
+            raise ValueError(f"Record too short for single chunk IRHeader: {len(raw_record)} bytes")
+        flag, label, img_id, img_id2 = struct.unpack("IfQQ", raw_record[8:32])
+        return IRHeader(flag=flag, label=label, id=img_id, id2=img_id2)
+    else:
+        pos = 0
+        payload = bytearray()
+        while pos < len(raw_record):
+            if pos + 8 > len(raw_record):
+                break
+            _, lrec = struct.unpack("II", raw_record[pos : pos + 8])
+            length = lrec & ((1 << 29) - 1)
+            cf = (lrec >> 29) & 7
+            payload.extend(raw_record[pos + 8 : pos + 8 + length])
+            pad = (4 - (length % 4)) % 4
+            pos += 8 + length + pad
+            if cf == 0:
+                break
+        if len(payload) < 24:
+            raise ValueError(f"Assembled multi-chunk payload too short for IRHeader: {len(payload)} bytes")
+        flag, label, img_id, img_id2 = struct.unpack("IfQQ", payload[:24])
+        return IRHeader(flag=flag, label=label, id=img_id, id2=img_id2)
+
+
+def pack_ir_record(flag: int, label: float, img_id: int, img_id2: int, body: bytes = b"") -> bytes:
+    """Pack a standard single-chunk MXNet RecordIO record with IRHeader."""
+    payload = struct.pack("IfQQ", flag, float(label), int(img_id), int(img_id2)) + body
+    magic = 0xCED7230A
+    lrecord = len(payload)
+    pad = (4 - (lrecord % 4)) % 4
+    return struct.pack("II", magic, lrecord) + payload + (b"\x00" * pad)
+class IndexedRecordReader:
+    """Reader for MXNet RecordIO .rec and .idx files supporting thread-safe / multi-worker access."""
+
+    def __init__(self, rec_path: str, idx_path: str, property_path: str | None = None):
+        self.rec_path = rec_path
+        self.idx_path = idx_path
+        self.property_path = property_path or os.path.join(os.path.dirname(rec_path), "property")
+        if not os.path.exists(self.rec_path):
+            raise FileNotFoundError(f"Record file not found: {self.rec_path}")
+        if not os.path.exists(self.idx_path):
+            raise FileNotFoundError(f"Index file not found: {self.idx_path}")
+
+        self.offsets: List[int] = []
+        with open(self.idx_path, "r") as f:
+            for line in f:
+                parts = line.strip().split("\t")
+                if len(parts) >= 2:
+                    self.offsets.append(int(parts[1]))
+
+        self.rec_file_size = os.path.getsize(self.rec_path)
+        self.offsets_with_eof = self.offsets + [self.rec_file_size]
+
+        with open(self.rec_path, "rb") as f_rec:
+            rec0_raw = self._read_raw(f_rec, self.offsets_with_eof[0], self.offsets_with_eof[1])
+            header0 = parse_ir_header(rec0_raw)
+
+        self.num_classes = 0
+        if int(header0.label) > 1:
+            self.num_classes = int(header0.id) - int(header0.label) - 1 if header0.id > 0 else 0
+
+        if os.path.exists(self.property_path):
+            with open(self.property_path, "r") as f_prop:
+                prop_line = f_prop.readline().strip()
+                if prop_line:
+                    parts = prop_line.split(",")
+                    self.num_classes = int(parts[0])
+                    self.height = int(parts[1]) if len(parts) > 1 else 112
+                    self.width = int(parts[2]) if len(parts) > 2 else 112
+                else:
+                    self.height, self.width = 112, 112
+        else:
+            self.height, self.width = 112, 112
+
+        if self.num_classes == 0 and int(header0.label) > 1:
+            self.num_classes = len(self.offsets) - 1 - (int(header0.label) - 1)
+
+        self.num_images = len(self.offsets) - 1 - self.num_classes
+        if self.num_images < 0:
+            self.num_images = len(self.offsets) - 1
+
+        self._file_handle: BinaryIO | None = None
+        self._file_pid: int = -1
+
+    def _get_file(self) -> BinaryIO:
+        pid = os.getpid()
+        if self._file_handle is None or self._file_pid != pid:
+            if self._file_handle is not None:
+                try:
+                    self._file_handle.close()
+                except Exception:
+                    pass
+            self._file_handle = open(self.rec_path, "rb")
+            self._file_pid = pid
+        return self._file_handle
+
+    @staticmethod
+    def _read_raw(f: BinaryIO, offset: int, next_offset: int) -> bytes:
+        f.seek(offset)
+        return f.read(next_offset - offset)
+
+    def read_record(self, idx: int) -> Tuple[IRHeader, bytes]:
+        if idx < 0 or idx >= len(self.offsets):
+            raise IndexError(f"Record index {idx} out of range [0, {len(self.offsets) - 1}]")
+
+        f = self._get_file()
+        raw = self._read_raw(f, self.offsets_with_eof[idx], self.offsets_with_eof[idx + 1])
+        header = parse_ir_header(raw)
+
+        _, lrecord = struct.unpack("II", raw[:8])
+        cflag = (lrecord >> 29) & 7
+        if cflag == 0:
+            body = raw[32:]
+        else:
+            pos = 0
+            body_parts = bytearray()
+            header_skipped = False
+            while pos < len(raw):
+                _, lrec = struct.unpack("II", raw[pos : pos + 8])
+                length = lrec & ((1 << 29) - 1)
+                cf = (lrec >> 29) & 7
+                chunk_data = raw[pos + 8 : pos + 8 + length]
+                if not header_skipped:
+                    body_parts.extend(chunk_data[24:])
+                    header_skipped = True
+                else:
+                    body_parts.extend(chunk_data)
+                pad = (4 - (length % 4)) % 4
+                pos += 8 + length + pad
+                if cf == 0:
+                    break
+            body = bytes(body_parts)
+
+        return header, body
+
+    def close(self):
+        if self._file_handle is not None:
+            try:
+                self._file_handle.close()
+            except Exception:
+                pass
+            self._file_handle = None
+
+    def __del__(self):
+        self.close()
+
+
+class IndexedRecordWriter:
+    """Writer for creating RecordIO .rec and .idx files."""
+
+    def __init__(self, rec_path: str, idx_path: str):
+        self.rec_path = rec_path
+        self.idx_path = idx_path
+        self.f_rec = open(rec_path, "wb")
+        self.f_idx = open(idx_path, "w")
+        self.current_offset = 0
+        self.record_count = 0
+
+    def write_record(self, packed_record: bytes) -> int:
+        offset = self.current_offset
+        self.f_rec.write(packed_record)
+        self.f_idx.write(f"{self.record_count}\t{offset}\n")
+        self.current_offset += len(packed_record)
+        self.record_count += 1
+        return offset
+
+    def close(self):
+        if self.f_rec:
+            self.f_rec.close()
+        if self.f_idx:
+            self.f_idx.close()
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, exc_type, exc_val, exc_tb):
+        self.close()
+
+

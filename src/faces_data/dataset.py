@@ -1,0 +1,78 @@
+"""PyTorch Dataset implementations for MS1M-ArcFace RecordIO datasets and verification benchmark bins."""
+
+import io
+import pickle
+from typing import Callable, Optional, Tuple, Any
+
+import torch
+from torch.utils.data import Dataset
+from PIL import Image
+
+from .recordio import IndexedRecordReader
+
+
+class FaceRecordDataset(Dataset):
+    """PyTorch Dataset for MS1M-ArcFace RecordIO datasets (train.rec, train.idx, property)."""
+
+    def __init__(self, rec_path: str, idx_path: Optional[str] = None, transform: Optional[Callable] = None):
+        super().__init__()
+        self.rec_path = rec_path
+        self.idx_path = idx_path or (rec_path[:-4] + ".idx" if rec_path.endswith(".rec") else rec_path + ".idx")
+        self.transform = transform
+
+        # Initialize reader (creates reader instance; in multiprocess DataLoader, each worker initializes its own reader instance and file descriptor)
+        self.reader = IndexedRecordReader(self.rec_path, self.idx_path)
+        self.num_classes = self.reader.num_classes
+        self.num_images = self.reader.num_images
+        self.height = self.reader.height
+        self.width = self.reader.width
+
+    def __len__(self) -> int:
+        return self.num_images
+
+    def __getitem__(self, index: int) -> Tuple[Any, int]:
+        # Record 0 is global header. Images are at records 1 .. num_images.
+        record_idx = index + 1
+        header, body = self.reader.read_record(record_idx)
+        label = int(header.label)
+
+        img = Image.open(io.BytesIO(body)).convert("RGB")
+        if self.transform is not None:
+            img = self.transform(img)
+
+        return img, label
+
+
+class FaceVerificationBinDataset(Dataset):
+    """PyTorch Dataset for evaluation benchmark .bin files (LFW, CFP-FP, AgeDB-30, etc.)."""
+
+    def __init__(self, bin_path: str, transform: Optional[Callable] = None):
+        super().__init__()
+        self.bin_path = bin_path
+        self.transform = transform
+
+        with open(bin_path, "rb") as f:
+            data = pickle.load(f, encoding="bytes")
+            if isinstance(data, tuple) and len(data) == 2:
+                self.bins, self.issame_list = data
+            else:
+                raise ValueError(f"Invalid verification benchmark bin format in {bin_path}")
+
+    def __len__(self) -> int:
+        return len(self.issame_list)
+
+    def __getitem__(self, index: int) -> Tuple[Any, Any, torch.Tensor]:
+        img1_bytes = self.bins[2 * index]
+        img2_bytes = self.bins[2 * index + 1]
+        is_same = self.issame_list[index]
+
+        img1 = Image.open(io.BytesIO(img1_bytes)).convert("RGB")
+        img2 = Image.open(io.BytesIO(img2_bytes)).convert("RGB")
+
+        if self.transform is not None:
+            img1 = self.transform(img1)
+            img2 = self.transform(img2)
+
+        is_same_tensor = torch.tensor(1 if is_same else 0, dtype=torch.long)
+        return img1, img2, is_same_tensor
+

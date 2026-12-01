@@ -344,33 +344,49 @@ def build_optimizer(
     model: torch.nn.Module,
     criterion: torch.nn.Module,
 ) -> torch.optim.Optimizer:
-    """Build the optimizer, optionally splitting backbone vs head param groups."""
+    """Build optimizer, excluding 1D/LayerScale params from weight decay in AdamW."""
     crit_params = list(criterion.parameters())
-    if args.head_lr is not None:
-        param_groups = [
-            {"params": model.parameters(), "lr": args.lr},
-            {"params": crit_params, "lr": args.head_lr},
-        ]
-    elif crit_params:
-        param_groups = [
-            {"params": model.parameters(), "lr": args.lr},
-            {"params": crit_params, "lr": args.lr},
-        ]
-    else:
-        param_groups = [{"params": model.parameters(), "lr": args.lr}]
 
     if args.optimizer == "sgd":
+        if args.head_lr is not None:
+            param_groups = [
+                {"params": model.parameters(), "lr": args.lr},
+                {"params": crit_params, "lr": args.head_lr},
+            ]
+        elif crit_params:
+            param_groups = [
+                {"params": model.parameters(), "lr": args.lr},
+                {"params": crit_params, "lr": args.lr},
+            ]
+        else:
+            param_groups = [{"params": model.parameters(), "lr": args.lr}]
         return torch.optim.SGD(
             param_groups,
             lr=args.lr,
             momentum=args.momentum,
             weight_decay=args.weight_decay,
         )
-    return torch.optim.AdamW(
-        param_groups,
-        lr=args.lr,
-        weight_decay=args.weight_decay,
-    )
+
+    # AdamW: do not apply weight_decay to biases, BatchNorm, PReLU, LayerScale nor protypes in the loss
+    decay, no_decay = [], []
+    for name, param in model.named_parameters():
+        if not param.requires_grad:
+            continue
+        if param.ndim <= 1 or name.endswith(".bias") or "gamma" in name:
+            no_decay.append(param)
+        else:
+            decay.append(param)
+
+    param_groups = [
+        {"params": decay, "lr": args.lr, "weight_decay": args.weight_decay},
+        {"params": no_decay, "lr": args.lr, "weight_decay": 0.0},
+    ]
+    if crit_params:
+        head_lr = args.head_lr if args.head_lr is not None else args.lr
+        param_groups.append({"params": crit_params, "lr": head_lr, "weight_decay": 0.0})
+
+    return torch.optim.AdamW(param_groups, lr=args.lr)
+
 
 
 def _pick_device(device_arg: str = "auto") -> torch.device:

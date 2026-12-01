@@ -10,6 +10,7 @@ Features
 * Optional debug mode that caps the number of batches per epoch.
 * ``AdaFaceLoss``-friendly: ``criterion.train()`` is called so its EMA buffers
   (``batch_mean``/``batch_std``) only update while ``self.training`` is True.
+* Live per-epoch CSV logging, console summary, and plot generation.
 """
 
 from __future__ import annotations
@@ -17,6 +18,7 @@ from __future__ import annotations
 import json
 import os
 import tempfile
+import time
 from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
@@ -77,8 +79,6 @@ class Trainer:
         if mixed_precision is not None:
             mp = str(mixed_precision).lower()
             if mp == "auto":
-                # AMP only on CUDA; CPU/MPS run in fp32 (fp16 on CPU emulates
-                # float32 and GradScaler can warn/fail on some ops).
                 if self.device.type == "cuda":
                     if torch.cuda.is_bf16_supported():
                         self.amp_dtype = torch.bfloat16
@@ -137,7 +137,6 @@ class Trainer:
             ctx = autocast(device_type=device.type, dtype=dtype) if use_amp else nullcontext()
             with ctx:
                 embeddings = self.model(images)
-                # angular losses (acos/pow/exp) are numerically safer in fp32
                 loss = self.criterion(embeddings.float(), labels)
 
             if scaler is not None:
@@ -154,7 +153,7 @@ class Trainer:
             batch_size = images.size(0)
             total_loss += float(loss.item()) * batch_size
             total_count += batch_size
-            pbar.set_postfix(loss=f"{float(loss.item()):.4f}")
+            pbar.set_postfix(loss=f"{total_loss / max(1, total_count):.4f}")
 
         avg_loss = total_loss / max(1, total_count)
         return {"train_loss": avg_loss}
@@ -220,24 +219,12 @@ class Trainer:
             raise
 
     def load_checkpoint(self, ckpt_path: str | os.PathLike[str]) -> int:
-        """Restore model/criterion/optimizer/scheduler state from a checkpoint.
-
-        The criterion is loaded with ``strict=False`` (and a shape-matching
-        fallback) so a run can be resumed even if the loss class changed.
-
-        Returns
-        -------
-        int
-            ``epoch + 1`` stored in the checkpoint, to be used as
-            ``start_epoch``.
-        """
+        """Restore model/criterion/optimizer/scheduler state from a checkpoint."""
         ckpt_path = Path(ckpt_path)
         ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
 
-        # backbone
         self.model.load_state_dict(ckpt["model_state_dict"], strict=True)
 
-        # criterion: strict=False + shape-matching fallback (loss may differ)
         crit_state = ckpt.get("criterion_state_dict")
         if crit_state is not None:
             try:
@@ -251,7 +238,6 @@ class Trainer:
                 }
                 self.criterion.load_state_dict(filtered, strict=False)
 
-        # optimizer / scheduler
         opt_state = ckpt.get("optimizer_state_dict")
         if opt_state is not None:
             self.optimizer.load_state_dict(opt_state)
@@ -262,7 +248,6 @@ class Trainer:
 
         self.best_mean_acc = float(ckpt.get("best_mean_acc", -1.0))
 
-        # history: prefer the checkpoint payload, fall back to history.csv
         history = ckpt.get("history")
         if history is None:
             history = load_history_csv(self.run_dir)
@@ -274,33 +259,37 @@ class Trainer:
 
     # -------------------------------------------------------------------- run
     def run(self, config: dict | None = None) -> dict[str, Any]:
-        """Execute the full training loop.
-
-        Parameters
-        ----------
-        config:
-            Optional configuration dict stored in each checkpoint and written to
-            the run report (e.g. ``vars(args)`` from the CLI).
-        """
+        """Execute the full training loop with live per-epoch logging and plots."""
         self.config = config
         self.run_dir.mkdir(parents=True, exist_ok=True)
 
         try:
             write_run_report(self.run_dir, config or {}, model=self.model, criterion=self.criterion)
         except Exception:
-            # reporting must never break training
             pass
 
         last_completed_epoch = self.start_epoch - 1
 
         try:
             for epoch in range(self.start_epoch, self.epochs + 1):
+                t0 = time.perf_counter()
                 train_metrics = self._train_one_epoch(epoch)
+                train_time = time.perf_counter() - t0
 
+                t0 = time.perf_counter()
                 do_validation = (epoch % self.eval_every == 0) or (epoch == self.epochs)
                 valid_metrics = self._validate() if do_validation else {}
+                valid_time = time.perf_counter() - t0
+                epoch_time = train_time + valid_time
 
-                row: dict[str, Any] = {"epoch": epoch, "lr": self._current_lr()}
+                lr = self._current_lr()
+                row: dict[str, Any] = {
+                    "epoch": epoch,
+                    "lr": lr,
+                    "train_time_sec": round(train_time, 2),
+                    "valid_time_sec": round(valid_time, 2),
+                    "epoch_time_sec": round(epoch_time, 2),
+                }
                 row.update(train_metrics)
                 row.update(valid_metrics)
 
@@ -318,8 +307,30 @@ class Trainer:
                 self._save_checkpoint(self.checkpoints_dir / "last_model.pth", epoch)
                 last_completed_epoch = epoch
 
+                # Console summary per epoch
+                val_parts = [
+                    f"{k[len('valid_'):]}={v:.4f}"
+                    for k, v in valid_metrics.items()
+                    if k != "valid_mean_acc"
+                ]
+                if mean_acc is not None:
+                    val_parts.append(f"mean={mean_acc:.4f}")
+                val_str = f" | {', '.join(val_parts)}" if val_parts else ""
+                print(
+                    f"Epoch [{epoch}/{self.epochs}] "
+                    f"loss={train_metrics['train_loss']:.4f}, lr={lr:.6f}"
+                    f"{val_str} | best={self.best_mean_acc:.4f} "
+                    f"({epoch_time:.1f}s)",
+                    flush=True,
+                )
+
+                # Live plot update at the end of every epoch
+                try:
+                    plot_history(self.run_dir, self.history)
+                except Exception as exc:
+                    print(f"[warn] plotting failed at epoch {epoch}: {exc}", flush=True)
+
         except KeyboardInterrupt:
-            # keep a checkpoint of the last completed epoch before re-raising
             if last_completed_epoch >= self.start_epoch:
                 self._save_checkpoint(
                     self.checkpoints_dir / "last_model.pth", last_completed_epoch

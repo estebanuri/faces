@@ -14,14 +14,15 @@ and IResNet (Deng et al., 2019):
 6. LayerScale (init=1e-6) + Stochastic Depth (DropPath) to stabilize deep residual blocks.
 
 [ADAPTED / REJECTED for aligned 112x112 face images]
-1. Stem (REJECTED Patchify 4x4 stride=4 -> ADOPTED IResNet 3x3 stride=1):
-   Aggressive 4x downsampling at input destroys fine facial texture on 112x112 crops.
-   We preserve 112x112 resolution through Stage 1 and downsample progressively:
-   112 -> 56 -> 28 -> 14 -> 7.
+1. Stem & Spatial Progression (IResNet-aligned: 112 -> 56 -> 28 -> 14 -> 7):
+   Instead of ConvNeXt's 4x4 stride=4 patchify stem, we use IResNet's 3x3 stride=1
+   stem at full 112x112 resolution to capture fine facial details, followed by four
+   stride-2 downsampling stages (56 -> 28 -> 14 -> 7). Running Stage 1 at 56x56
+   instead of 112x112 cuts activation VRAM by ~4x and allows Stage 4 (7x7 depthwise
+   kernel) to operate directly on the final 7x7 spatial grid before flattening.
 2. Depthwise Kernels (ADAPTED [7, 7, 7, 7] -> [3, 3, 5, 7]):
-   Early high-resolution stages (112x112, 56x56) use 3x3 kernels for compute/memory
-   efficiency and fine local detail; deeper stages (28x28, 14x14) scale to 5x5 and 7x7
-   for global facial receptive fields.
+   Early stages (56x56, 28x28) use 3x3 kernels for compute/memory efficiency and local
+   detail; deeper stages (14x14, 7x7) scale to 5x5 and 7x7 for global facial context.
 3. Normalization (REJECTED LayerNorm -> ADOPTED BatchNorm2d in NCHW):
    With canonically aligned faces and large batch sizes (e.g., 512), BatchNorm2d
    converges faster, avoids NCHW <-> NHWC tensor permutations on GPU, and folds into
@@ -46,13 +47,6 @@ Because the spatial head flattens a 7x7 feature map into a 512-D embedding
   iresnet18           |    ~11.1M       |  512*49*512 = 12.84M|   ~24.0M
   iresnet34           |    ~21.3M       |  512*49*512 = 12.84M|   ~34.1M
   iresnet50           |    ~30.8M       |  512*49*512 = 12.84M|   ~43.6M
-
-Notes:
-- fconvnext_tiny matches iresnet18's exact spatial head footprint (12.84M) while using
-  ~3.5x fewer backbone parameters (~3.2M vs ~11.1M), making it the primary apples-to-apples
-  efficiency/accuracy benchmark against iresnet18.
-- fconvnext_small matches iresnet18 in backbone capacity (~9.8M vs ~11.1M) and sits
-  between iresnet18 and iresnet34 in total parameters (~29.1M).
 """
 
 from __future__ import annotations
@@ -118,7 +112,6 @@ class FaceConvNeXtBlock(nn.Module):
         super().__init__()
         hidden_dim = int(dim * expansion_ratio)
 
-        # 1. Spatial depthwise filtering (per channel)
         self.dwconv = nn.Conv2d(
             dim,
             dim,
@@ -127,16 +120,11 @@ class FaceConvNeXtBlock(nn.Module):
             groups=dim,
             bias=False,
         )
-        # 2. Native NCHW BatchNorm2d (replaces LayerNorm from vanilla ConvNeXt)
         self.norm = nn.BatchNorm2d(dim, eps=1e-5)
-
-        # 3. Inverted bottleneck using 1x1 convolutions (avoids NCHW <-> NHWC transposes)
         self.pwconv1 = nn.Conv2d(dim, hidden_dim, kernel_size=1, bias=False)
-        # 4. Single activation inside the expanded 4C space (PReLU by default)
         self.act = _make_activation(act_type, hidden_dim)
         self.pwconv2 = nn.Conv2d(hidden_dim, dim, kernel_size=1, bias=False)
 
-        # 5. LayerScale: learnable per-channel residual scaling initialized near zero
         if layer_scale_init_value > 0:
             self.gamma = nn.Parameter(
                 layer_scale_init_value * torch.ones((1, dim, 1, 1)),
@@ -164,19 +152,19 @@ class FaceConvNeXtBlock(nn.Module):
 
 class FaceConvNeXt(nn.Module):
     """
-    FaceConvNeXt backbone for 112x112 aligned facial images.
+    FaceConvNeXt backbone for 112x112 aligned facial images (IResNet spatial layout).
 
     Spatial resolution progression:
       Input:   (B, 3,   112, 112)
       Stem:    (B, C0,  112, 112)  [Conv 3x3 s=1 + BN + PReLU]
-      Stage 1: (B, C0,  112, 112)  [k=3]
-      Down 1:  (B, C1,   56,  56)  [Conv 3x3 s=2 + BN]
-      Stage 2: (B, C1,   56,  56)  [k=3]
-      Down 2:  (B, C2,   28,  28)  [Conv 3x3 s=2 + BN]
-      Stage 3: (B, C2,   28,  28)  [k=5]
-      Down 3:  (B, C3,   14,  14)  [Conv 3x3 s=2 + BN]
-      Stage 4: (B, C3,   14,  14)  [k=7]
-      Down 4:  (B, C3,    7,   7)  [Conv 3x3 s=2 + BN] -> matches IResNet 7x7 grid
+      Down 1:  (B, C0,   56,  56)  [Conv 3x3 s=2 + BN]
+      Stage 1: (B, C0,   56,  56)  [k=3]
+      Down 2:  (B, C1,   28,  28)  [Conv 3x3 s=2 + BN]
+      Stage 2: (B, C1,   28,  28)  [k=3]
+      Down 3:  (B, C2,   14,  14)  [Conv 3x3 s=2 + BN]
+      Stage 3: (B, C2,   14,  14)  [k=5]
+      Down 4:  (B, C3,    7,   7)  [Conv 3x3 s=2 + BN]
+      Stage 4: (B, C3,    7,   7)  [k=7] -> full-face receptive field on 7x7 grid
       Head:    (B, num_features)   [BN2d -> Dropout -> Flatten -> Linear -> BN1d]
     """
 
@@ -201,34 +189,29 @@ class FaceConvNeXt(nn.Module):
         self.num_features = num_features
         feat_spatial = input_size // 16  # 112 // 16 = 7
 
-        # 1. IResNet-style stem (preserves full 112x112 spatial detail at entry)
+        # 1. IResNet-style stem at full 112x112 resolution
         self.stem = nn.Sequential(
             nn.Conv2d(3, dims[0], kernel_size=3, stride=1, padding=1, bias=False),
             nn.BatchNorm2d(dims[0], eps=1e-5),
             _make_activation(act_type, dims[0]),
         )
 
-        # 2. Separate ConvNeXt-style downsampling layers (Conv 3x3 s=2 + BN)
-        # Includes a final 14x14 -> 7x7 reduction to match IResNet's 7x7 spatial grid
-        # before the Flatten -> Linear projection.
+        # 2. Four stride-2 downsampling layers preceding each stage (112->56->28->14->7)
+        in_dims = [dims[0], dims[0], dims[1], dims[2]]
         self.downsample_layers = nn.ModuleList(
             [
                 nn.Sequential(
-                    nn.Conv2d(dims[0], dims[1], kernel_size=3, stride=2, padding=1, bias=False),
-                    nn.BatchNorm2d(dims[1], eps=1e-5),
-                ),
-                nn.Sequential(
-                    nn.Conv2d(dims[1], dims[2], kernel_size=3, stride=2, padding=1, bias=False),
-                    nn.BatchNorm2d(dims[2], eps=1e-5),
-                ),
-                nn.Sequential(
-                    nn.Conv2d(dims[2], dims[3], kernel_size=3, stride=2, padding=1, bias=False),
-                    nn.BatchNorm2d(dims[3], eps=1e-5),
-                ),
-                nn.Sequential(
-                    nn.Conv2d(dims[3], dims[3], kernel_size=3, stride=2, padding=1, bias=False),
-                    nn.BatchNorm2d(dims[3], eps=1e-5),
-                ),
+                    nn.Conv2d(
+                        in_dims[i],
+                        dims[i],
+                        kernel_size=3,
+                        stride=2,
+                        padding=1,
+                        bias=False,
+                    ),
+                    nn.BatchNorm2d(dims[i], eps=1e-5),
+                )
+                for i in range(4)
             ]
         )
 
@@ -284,14 +267,9 @@ class FaceConvNeXt(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x = self.stem(x)                   # 112x112
-        x = self.stages[0](x)              # 112x112 (k=3)
-        x = self.downsample_layers[0](x)   # 56x56
-        x = self.stages[1](x)              # 56x56   (k=3)
-        x = self.downsample_layers[1](x)   # 28x28
-        x = self.stages[2](x)              # 28x28   (k=5)
-        x = self.downsample_layers[2](x)   # 14x14
-        x = self.stages[3](x)              # 14x14   (k=7)
-        x = self.downsample_layers[3](x)   # 7x7
+        for i in range(4):
+            x = self.downsample_layers[i](x)  # 56 -> 28 -> 14 -> 7
+            x = self.stages[i](x)
         x = self.head(x)                   # (B, num_features)
         return x
 

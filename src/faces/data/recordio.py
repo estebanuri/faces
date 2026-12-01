@@ -55,6 +55,8 @@ def pack_ir_record(flag: int, label: float, img_id: int, img_id2: int, body: byt
     lrecord = len(payload)
     pad = (4 - (lrecord % 4)) % 4
     return struct.pack("II", magic, lrecord) + payload + (b"\x00" * pad)
+
+
 class IndexedRecordReader:
     """Reader for MXNet RecordIO .rec and .idx files supporting thread-safe / multi-worker access."""
 
@@ -129,31 +131,49 @@ class IndexedRecordReader:
         self._file_handle: BinaryIO | None = None
         self._file_pid: int = -1
 
+    def read_header(self, idx: int) -> IRHeader:
+        """Read only the 32-byte RecordIO header without fetching image payload."""
+        if idx < 0 or idx >= len(self.offsets):
+            raise IndexError(f"Record index {idx} out of range [0, {len(self.offsets) - 1}]")
+        f = self._get_file()
+        start = self.offsets_with_eof[idx]
+        end = min(self.offsets_with_eof[idx + 1], start + 32)
+        raw = self._read_raw(f, start, end)
+        return parse_ir_header(raw)
+
     def get_class_ranges(self) -> dict[int, tuple[int, int]]:
-        """Read identity queue at the end of the .rec or fallback to scanning headers.
+        """Read identity queue at the end of the .rec in a single sequential read,
+        or fallback to scanning headers.
         Returns {class_id: (start_idx, end_idx)} in 0-based dataset sample indices [start, end).
         """
         class_ranges = {}
-        if self.num_classes > 0:
+        first_meta_idx = self.num_images + 1
+        if self.num_classes > 0 and first_meta_idx < len(self.offsets):
             try:
+                f = self._get_file()
+                start_off = self.offsets_with_eof[first_meta_idx]
+                end_off = self.offsets_with_eof[-1]
+                meta_blob = self._read_raw(f, start_off, end_off)
+
                 for cls_idx in range(self.num_classes):
-                    rec_idx = self.num_images + 1 + cls_idx
-                    if rec_idx < len(self.offsets):
-                        header, _ = self.read_record(rec_idx)
-                        class_id = int(header.label)
-                        start_img_idx_1based = int(header.id)
-                        end_img_idx_1based = int(header.id2)
-                        start_0based = start_img_idx_1based - 1
-                        end_0based = end_img_idx_1based - 1  # inclusive record index converted to exclusive end index
-                        if start_0based < end_0based:
-                            class_ranges[class_id] = (start_0based, end_0based)
+                    rec_idx = first_meta_idx + cls_idx
+                    if rec_idx >= len(self.offsets):
+                        break
+                    rel_start = self.offsets_with_eof[rec_idx] - start_off
+                    rel_end = self.offsets_with_eof[rec_idx + 1] - start_off
+                    header = parse_ir_header(meta_blob[rel_start:rel_end])
+                    class_id = int(header.label)
+                    start_0based = int(header.id) - 1
+                    end_0based = int(header.id2) - 1
+                    if start_0based < end_0based:
+                        class_ranges[class_id] = (start_0based, end_0based)
             except Exception:
                 class_ranges = {}
 
         if not class_ranges:
             for i in range(1, self.num_images + 1):
                 try:
-                    header, _ = self.read_record(i)
+                    header = self.read_header(i)
                     lbl = int(header.label)
                     sample_idx = i - 1
                     if lbl not in class_ranges:
@@ -165,7 +185,6 @@ class IndexedRecordReader:
             class_ranges = {k: tuple(v) for k, v in class_ranges.items()}
 
         return class_ranges
-
 
     def _get_file(self) -> BinaryIO:
         pid = os.getpid()
@@ -269,5 +288,3 @@ class IndexedRecordWriter:
 
     def __exit__(self, exc_type, exc_val, exc_tb):
         self.close()
-
-

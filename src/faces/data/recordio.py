@@ -79,10 +79,6 @@ class IndexedRecordReader:
         self.rec_file_size = os.path.getsize(self.rec_path)
         self.offsets_with_eof = self.offsets + [self.rec_file_size]
 
-        with open(self.rec_path, "rb") as f_rec:
-            rec0_raw = self._read_raw(f_rec, self.offsets_with_eof[0], self.offsets_with_eof[1])
-            header0 = parse_ir_header(rec0_raw)
-
         self.num_images = 0
         self.num_classes = 0
 
@@ -100,29 +96,21 @@ class IndexedRecordReader:
         else:
             self.height, self.width = 112, 112
 
-        # Determinar num_images exactamente.
-        if int(header0.label) > 1:
-            # header0.label > 1 indica el índice 1-based donde empiezan los
-            # registros de metadatos de clases al final del .rec.
-            self.num_images = min(int(header0.label) - 1, len(self.offsets) - 1)
-        elif self.num_classes > 0 and len(self.offsets) - 1 > self.num_classes:
-            # Con num_classes conocido (property) y metadatos al final, restar.
-            self.num_images = len(self.offsets) - 1 - self.num_classes
-        else:
-            # Fallback: búsqueda binaria sobre 1 .. len(self.offsets) - 1 para
-            # encontrar el último registro con imagen real. Los registros de
-            # metadatos de clase al final tienen body vacío (exactamente 32 bytes).
-            lo, hi = 1, len(self.offsets) - 1
-            last_image = 0
-            while lo <= hi:
-                mid = (lo + hi) // 2
-                body_size = self.offsets_with_eof[mid + 1] - self.offsets_with_eof[mid]
-                if body_size > 32:
-                    last_image = mid
-                    lo = mid + 1
-                else:
-                    hi = mid - 1
-            self.num_images = last_image
+        # Determinar num_images exactamente mediante búsqueda binaria sobre los
+        # tamaños de registro: las imágenes reales tienen payload JPEG (> 32 bytes),
+        # mientras que los registros de metadatos de clase al final tienen body
+        # vacío (exactamente 32 bytes).
+        lo, hi = 1, len(self.offsets) - 1
+        last_image = 0
+        while lo <= hi:
+            mid = (lo + hi) // 2
+            body_size = self.offsets_with_eof[mid + 1] - self.offsets_with_eof[mid]
+            if body_size > 32:
+                last_image = mid
+                lo = mid + 1
+            else:
+                hi = mid - 1
+        self.num_images = last_image
 
         # Finalmente, si num_classes == 0, deducirlo.
         if self.num_classes == 0:

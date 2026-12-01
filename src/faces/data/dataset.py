@@ -35,21 +35,26 @@ class FaceRecordDataset(Dataset):
 
     def __getitem__(self, index: int) -> Tuple[Any, int]:
         # Record 0 is global header. Images are at records 1 .. num_images.
-        record_idx = index + 1
-        header, body = self.reader.read_record(record_idx)
-        label = int(header.label)
+        for attempt in range(5):
+            curr_idx = (index + attempt) % self.num_images
+            record_idx = curr_idx + 1
+            header, body = self.reader.read_record(record_idx)
+            label = int(header.label)
 
-        if not body:
-            raise ValueError(
-                f"Empty record body at record_idx={record_idx} "
-                f"in {self.rec_path} (header={header!r}). "
-                "Check that num_images/num_classes were computed correctly."
-            )
-        img = Image.open(io.BytesIO(body)).convert("RGB")
-        if self.transform is not None:
-            img = self.transform(img)
+            if not body:
+                continue
+            try:
+                img = Image.open(io.BytesIO(body)).convert("RGB")
+                if self.transform is not None:
+                    img = self.transform(img)
+                return img, label
+            except Exception as exc:
+                print(f"[warn] Skipping corrupt image at record_idx={record_idx}: {exc}", flush=True)
+                continue
 
-        return img, label
+        raise RuntimeError(
+            f"Failed to decode a valid image after 5 attempts starting at index={index} in {self.rec_path}"
+        )
 
 def get_arcface_loader(
     dataset: FaceRecordDataset,

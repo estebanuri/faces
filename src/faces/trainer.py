@@ -1,17 +1,4 @@
-"""FaceTrainer: robust face-recognition training loop.
-
-Features
---------
-* Idempotent runs (``run_dir`` can be resumed).
-* Atomic checkpoints (temp file + ``os.replace``) for ``last_model.pth`` and
-  ``best_model.pth``.
-* Mixed precision (AMP) with automatic ``bf16``/``fp16`` selection on CUDA;
-  disabled on CPU/MPS by default.
-* Optional debug mode that caps the number of batches per epoch.
-* ``AdaFaceLoss``-friendly: ``criterion.train()`` is called so its EMA buffers
-  (``batch_mean``/``batch_std``) only update while ``self.training`` is True.
-* Live per-epoch CSV logging, console summary, and plot generation.
-"""
+"""FaceTrainer: robust face-recognition training loop."""
 
 from __future__ import annotations
 
@@ -19,7 +6,9 @@ import json
 import os
 import tempfile
 import time
+import traceback
 from contextlib import nullcontext
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -70,6 +59,7 @@ class Trainer:
 
         self.checkpoints_dir = self.run_dir / "checkpoints"
         self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+        self.log_path = self.run_dir / "train.log"
 
         # ---- mixed precision resolution -----------------------------------
         self.amp_enabled = False
@@ -103,6 +93,19 @@ class Trainer:
         self.start_epoch = 1
         self.history: dict[str, list] = {}
         self.config: dict | None = None
+
+    def log(self, msg: str) -> None:
+        """Print to stdout and append timestamped line to <run_dir>/train.log."""
+        ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        line = f"[{ts}] {msg}"
+        print(line, flush=True)
+        try:
+            self.run_dir.mkdir(parents=True, exist_ok=True)
+            with self.log_path.open("a", encoding="utf-8") as f:
+                f.write(line + "\n")
+                f.flush()
+        except Exception:
+            pass
 
     # ------------------------------------------------------------------ train
     def _train_one_epoch(self, epoch: int) -> dict[str, float]:
@@ -192,6 +195,7 @@ class Trainer:
         """Atomic checkpoint save (temp file in same dir + os.replace)."""
         payload: dict[str, Any] = {
             "epoch": int(epoch),
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
             "model_state_dict": self.model.state_dict(),
             "criterion_state_dict": self.criterion.state_dict(),
             "optimizer_state_dict": self.optimizer.state_dict(),
@@ -253,8 +257,14 @@ class Trainer:
             history = load_history_csv(self.run_dir)
         self.history = dict(history) if history else {}
 
-        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        prev_epoch = int(ckpt.get("epoch", 0))
+        prev_ts = ckpt.get("timestamp", "unknown")
+        start_epoch = prev_epoch + 1
         self.start_epoch = start_epoch
+        self.log(
+            f"[resume] loaded {ckpt_path} (completed epoch={prev_epoch} at {prev_ts}, "
+            f"best_mean_acc={self.best_mean_acc:.4f}) -> start_epoch={start_epoch}"
+        )
         return start_epoch
 
     # -------------------------------------------------------------------- run
@@ -263,15 +273,28 @@ class Trainer:
         self.config = config
         self.run_dir.mkdir(parents=True, exist_ok=True)
 
+        is_resume = self.start_epoch > 1
         try:
-            write_run_report(self.run_dir, config or {}, model=self.model, criterion=self.criterion)
+            write_run_report(
+                self.run_dir,
+                config or {},
+                model=self.model,
+                criterion=self.criterion,
+                append=is_resume,
+            )
         except Exception:
             pass
+
+        self.log(
+            f"[start] run_dir={self.run_dir} epochs={self.start_epoch}..{self.epochs} "
+            f"device={self.device} amp={self.amp_dtype} batches/epoch={len(self.train_loader)}"
+        )
 
         last_completed_epoch = self.start_epoch - 1
 
         try:
             for epoch in range(self.start_epoch, self.epochs + 1):
+                self.log(f"[epoch_begin] Epoch {epoch}/{self.epochs}")
                 t0 = time.perf_counter()
                 train_metrics = self._train_one_epoch(epoch)
                 train_time = time.perf_counter() - t0
@@ -284,6 +307,7 @@ class Trainer:
 
                 lr = self._current_lr()
                 row: dict[str, Any] = {
+                    "timestamp": datetime.now().isoformat(timespec="seconds"),
                     "epoch": epoch,
                     "lr": lr,
                     "train_time_sec": round(train_time, 2),
@@ -307,7 +331,7 @@ class Trainer:
                 self._save_checkpoint(self.checkpoints_dir / "last_model.pth", epoch)
                 last_completed_epoch = epoch
 
-                # Console summary per epoch
+                # Console + train.log summary per epoch
                 val_parts = [
                     f"{k[len('valid_'):]}={v:.4f}"
                     for k, v in valid_metrics.items()
@@ -316,35 +340,47 @@ class Trainer:
                 if mean_acc is not None:
                     val_parts.append(f"mean={mean_acc:.4f}")
                 val_str = f" | {', '.join(val_parts)}" if val_parts else ""
-                print(
+                self.log(
                     f"Epoch [{epoch}/{self.epochs}] "
                     f"loss={train_metrics['train_loss']:.4f}, lr={lr:.6f}"
                     f"{val_str} | best={self.best_mean_acc:.4f} "
-                    f"({epoch_time:.1f}s)",
-                    flush=True,
+                    f"({epoch_time:.1f}s)"
                 )
 
                 # Live plot update at the end of every epoch
                 try:
                     plot_history(self.run_dir, self.history)
                 except Exception as exc:
-                    print(f"[warn] plotting failed at epoch {epoch}: {exc}", flush=True)
+                    self.log(f"[warn] plotting failed at epoch {epoch}: {exc}")
 
         except KeyboardInterrupt:
+            self.log(
+                f"[interrupted] KeyboardInterrupt after epoch {last_completed_epoch}"
+            )
             if last_completed_epoch >= self.start_epoch:
                 self._save_checkpoint(
                     self.checkpoints_dir / "last_model.pth", last_completed_epoch
                 )
             raise
+        except Exception as exc:
+            self.log(
+                f"[error] crashed after epoch {last_completed_epoch}: {exc}\n"
+                f"{traceback.format_exc()}"
+            )
+            raise
 
         final_epoch = last_completed_epoch
         completed = {
             "status": "completed",
+            "timestamp": datetime.now().isoformat(timespec="seconds"),
             "final_epoch": int(final_epoch),
             "best_mean_acc": float(self.best_mean_acc),
         }
         (self.run_dir / "completed.json").write_text(
             json.dumps(completed, indent=2), encoding="utf-8"
+        )
+        self.log(
+            f"[completed] final_epoch={final_epoch} best_mean_acc={self.best_mean_acc:.4f}"
         )
 
         try:

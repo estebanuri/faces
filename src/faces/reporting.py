@@ -4,7 +4,6 @@ Uses matplotlib with the "Agg" backend (headless-friendly).
 """
 
 import csv
-import json
 import platform
 from datetime import datetime
 from pathlib import Path
@@ -42,28 +41,14 @@ def _asdict(obj):
     return str(obj)
 
 
-def write_run_report(run_dir, config_dict, model=None, criterion=None) -> Path:
-    """Write ``run_report.txt`` capturing the full run configuration.
-
-    Parameters
-    ----------
-    run_dir:
-        Directory where the report is written.
-    config_dict:
-        Dictionary of hyperparameters / configuration to record.
-    model:
-        Optional torch.nn.Module; if given, total and trainable parameter
-        counts are reported.
-    criterion:
-        Optional criterion (kept for interface compatibility; currently only
-        noted in the report when it is a module with a repr).
-    """
+def write_run_report(run_dir, config_dict, model=None, criterion=None, append: bool = False) -> Path:
+    """Write or append ``run_report.txt`` capturing the full run configuration."""
     run_dir = Path(run_dir)
     run_dir.mkdir(parents=True, exist_ok=True)
     out = run_dir / "run_report.txt"
 
     lines = [
-        "RUN REPORT",
+        "RUN REPORT" if not append else "RUN RESUME REPORT",
         "=" * 70,
         f"timestamp: {datetime.now().isoformat(timespec='seconds')}",
         f"run_dir: {run_dir}",
@@ -101,7 +86,12 @@ def write_run_report(run_dir, config_dict, model=None, criterion=None) -> Path:
             pass
 
     lines.append("")
-    out.write_text("\n".join(lines), encoding="utf-8")
+    text = "\n".join(lines)
+    if append and out.exists():
+        with out.open("a", encoding="utf-8") as f:
+            f.write("\n" + text)
+    else:
+        out.write_text(text, encoding="utf-8")
     return out
 
 
@@ -148,21 +138,7 @@ def _save(fig, path: Path) -> None:
 
 
 def plot_history(run_dir, history: dict[str, list]) -> dict[str, Path]:
-    """Generate benchmark/loss plots from a history dict.
-
-    Parameters
-    ----------
-    run_dir:
-        Directory where plots are written (under ``plots/``).
-    history:
-        Dictionary mapping column name -> list of values (as returned by
-        :func:`load_history_csv`).
-
-    Returns
-    -------
-    dict[str, Path]
-        Mapping of plot name to saved file path.
-    """
+    """Generate benchmark/loss plots from a history dict."""
     run_dir = Path(run_dir)
     paths: dict[str, Path] = {}
     if not history:
@@ -211,8 +187,9 @@ def plot_history(run_dir, history: dict[str, list]) -> dict[str, Path]:
     # --- benchmarks accuracy plot ---
     fig, ax = plt.subplots(figsize=(9, 4.5))
 
+    excluded_valid = {"valid_mean_acc", "valid_time_sec"}
     benchmark_keys = sorted(
-        k for k in history if k.startswith("valid_") and k != "valid_mean_acc"
+        k for k in history if k.startswith("valid_") and k not in excluded_valid
     )
     any_plotted = False
     for key in benchmark_keys:

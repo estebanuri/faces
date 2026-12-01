@@ -1,14 +1,5 @@
 #!/usr/bin/env python3
-"""CLI entrypoint to launch face-recognition training experiments.
-
-Example
--------
-    python src/faces/train.py \\
-        --rec-path data/faces_emore/train.rec \\
-        --val-bins data/benchmarks/lfw.bin data/benchmarks/cplfw.bin \\
-        --arch iresnet50 --loss arcface --epochs 20 --batch-size 128 \\
-        --run-name exp_arcface_iresnet50
-"""
+"""CLI entrypoint to launch face-recognition training experiments."""
 
 from __future__ import annotations
 
@@ -24,8 +15,6 @@ import torch
 from torch.optim import lr_scheduler
 from torchvision import transforms
 
-# Ensure ``src/`` is importable when running this file directly as a script
-# (``python src/faces/train.py``) without installing the package.
 _SRC_ROOT = Path(__file__).resolve().parents[1]  # .../faces/src
 if str(_SRC_ROOT) not in sys.path:
     sys.path.insert(0, str(_SRC_ROOT))
@@ -61,8 +50,38 @@ LOSSES = {
     "triplet": BatchHardTripletLoss,
 }
 
+_LATEST_SENTINEL = "__latest__"
 
-def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
+# Claves estructurales que definen los pesos del checkpoint y NO pueden cambiar al reanudar.
+_LOCKED_CKPT_KEYS = ("arch", "embedding_size", "loss")
+
+# Claves que se heredan del checkpoint al reanudar si el usuario no las pasó por CLI.
+_INHERITED_CKPT_KEYS = (
+    "rec_path",
+    "idx_path",
+    "val_bins",
+    "arch",
+    "pretrained",
+    "dropout",
+    "embedding_size",
+    "loss",
+    "s",
+    "m",
+    "margin",
+    "epochs",
+    "batch_size",
+    "pk_p",
+    "pk_k",
+    "lr",
+    "head_lr",
+    "optimizer",
+    "momentum",
+    "weight_decay",
+    "seed",
+)
+
+
+def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, set[str]]:
     parser = argparse.ArgumentParser(
         description="Train a face-recognition model on MS1M-style RecordIO data."
     )
@@ -101,9 +120,16 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--run-name", default=None, help="Name of the run directory.")
     parser.add_argument(
         "--resume",
+        nargs="?",
+        const=_LATEST_SENTINEL,
         default=None,
-        help="Path to a checkpoint or a run directory "
-        "(uses checkpoints/last_model.pth).",
+        help="Resume training: pass a checkpoint path, a run directory, "
+        "or bare --resume to automatically pick the most recent run.",
+    )
+    parser.add_argument(
+        "--force-restart",
+        action="store_true",
+        help="Do not auto-resume when --run-name already exists; create a new suffixed run.",
     )
 
     # ---- model / loss -----------------------------------------------------
@@ -173,8 +199,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--head-lr",
         type=float,
         default=None,
-        help="Optional LR for the criterion head (two param groups). "
-        "Useful when fine-tuning from --pretrained.",
+        help="Optional LR for the criterion head (two param groups).",
     )
     parser.add_argument(
         "--optimizer",
@@ -195,15 +220,13 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument(
         "--mixed-precision",
         default=os.getenv("MIXED_PRECISION", "auto"),
-        help="Mixed precision mode: auto, fp16, bf16, or none (defaults to "
-        "MIXED_PRECISION env var or auto).",
+        help="Mixed precision mode: auto, fp16, bf16, or none.",
     )
     parser.add_argument(
         "--device",
         choices=["auto", "cpu", "cuda", "mps"],
         default=os.getenv("DEVICE", "auto"),
-        help="Compute device: auto (cuda > mps > cpu), cpu, cuda, or mps "
-        "(defaults to DEVICE env var or auto).",
+        help="Compute device: auto (cuda > mps > cpu), cpu, cuda, or mps.",
     )
     parser.add_argument(
         "--seed", type=int, default=int(os.getenv("SEED", "42")), help="Random seed."
@@ -214,11 +237,53 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         const=4,
         default=0,
         type=int,
-        help="Debug mode: cap batches per epoch "
-        "(default 0=off; bare flag => 4).",
+        help="Debug mode: cap batches per epoch (default 0=off; bare flag => 4).",
     )
 
-    return parser.parse_args(argv)
+    raw_argv = sys.argv[1:] if argv is None else argv
+    explicit_flags: set[str] = set()
+    for token in raw_argv:
+        if token.startswith("--"):
+            name = token[2:].split("=", 1)[0].replace("-", "_")
+            explicit_flags.add(name)
+
+    return parser.parse_args(argv), explicit_flags
+
+
+def _find_latest_checkpoint(runs_root: Path) -> Path:
+    """Find the most recently modified checkpoints/last_model.pth under runs_root."""
+    if not runs_root.exists():
+        raise FileNotFoundError(f"Runs directory does not exist: {runs_root}")
+    candidates = list(runs_root.glob("*/checkpoints/last_model.pth"))
+    if not candidates:
+        raise FileNotFoundError(
+            f"No checkpoints/last_model.pth found in any run under {runs_root}"
+        )
+    return max(candidates, key=lambda p: p.stat().st_mtime)
+
+
+def _merge_checkpoint_config(
+    args: argparse.Namespace, explicit_flags: set[str], ckpt_path: Path
+) -> None:
+    """Restore saved hyperparameters from checkpoint and guard incompatible overrides."""
+    ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    saved_cfg = ckpt.get("config")
+    if not isinstance(saved_cfg, dict):
+        return
+
+    for key in _LOCKED_CKPT_KEYS:
+        if key in explicit_flags and key in saved_cfg:
+            cli_val = getattr(args, key)
+            saved_val = saved_cfg[key]
+            if cli_val != saved_val:
+                raise ValueError(
+                    f"Cannot override '--{key.replace('_', '-')}' ({cli_val!r}) when resuming "
+                    f"checkpoint {ckpt_path} trained with {saved_val!r}."
+                )
+
+    for key in _INHERITED_CKPT_KEYS:
+        if key not in explicit_flags and key in saved_cfg:
+            setattr(args, key, saved_cfg[key])
 
 
 def build_criterion(
@@ -243,7 +308,6 @@ def build_criterion(
             s=args.s,
         )
     if loss_name == "magface":
-        # MagFaceLoss uses l_margin/u_margin, NOT m -> do not pass args.m.
         return MagFaceLoss(
             embedding_size=embedding_size,
             num_classes=num_classes,
@@ -299,11 +363,8 @@ def _pick_device(device_arg: str = "auto") -> torch.device:
 
 
 def main(argv: list[str] | None = None) -> None:
-    # Load .env (if present) before parsing args so env vars are available for
-    # defaults. Existing exported shell/Slurm variables take precedence.
     load_dotenv(override=False)
-    args = parse_args(argv)
-    seed_everything(args.seed)
+    args, explicit_flags = parse_args(argv)
 
     # ---- paths / run dir --------------------------------------------------
     paths = resolve_paths(
@@ -311,9 +372,54 @@ def main(argv: list[str] | None = None) -> None:
         persistent=args.persistent_dir,
         runs_dir=args.runs_dir,
     )
-    resume = bool(args.resume)
 
-    # ---- resolve rec-path: CLI flag > DATASET_DIR/train.rec > error -------
+    run_dir: Path | None = None
+    ckpt_path: Path | None = None
+
+    if args.resume is not None:
+        if args.resume == _LATEST_SENTINEL:
+            ckpt_path = _find_latest_checkpoint(Path(paths.runs)).resolve()
+            run_dir = ckpt_path.parent.parent.resolve()
+            print(
+                f"[auto-resume] Most recent checkpoint selected: {ckpt_path}",
+                flush=True,
+            )
+        else:
+            p = Path(os.path.expandvars(args.resume)).expanduser()
+            if p.is_dir():
+                run_dir = p.resolve()
+                ckpt_path = run_dir / "checkpoints" / "last_model.pth"
+                if not ckpt_path.exists():
+                    raise FileNotFoundError(
+                        f"No se encontró checkpoints/last_model.pth en {run_dir}"
+                    )
+            else:
+                ckpt_path = p.resolve()
+                if not ckpt_path.exists():
+                    raise FileNotFoundError(f"Checkpoint no encontrado: {ckpt_path}")
+                run_dir = ckpt_path.parent.parent.resolve()
+    elif args.run_name and not args.force_restart:
+        candidate_dir = Path(paths.runs) / args.run_name
+        candidate_ckpt = candidate_dir / "checkpoints" / "last_model.pth"
+        if candidate_ckpt.exists():
+            run_dir = candidate_dir.resolve()
+            ckpt_path = candidate_ckpt.resolve()
+            print(
+                f"[auto-resume] Existing checkpoint found at {ckpt_path}; resuming run.",
+                flush=True,
+            )
+
+    if ckpt_path is not None:
+        _merge_checkpoint_config(args, explicit_flags, ckpt_path)
+
+    if run_dir is None:
+        run_dir = next_run_dir(paths.runs, args.run_name, resume=False)
+    run_dir.mkdir(parents=True, exist_ok=True)
+    args.run_name = run_dir.name
+
+    seed_everything(args.seed)
+
+    # ---- resolve rec-path: CLI/ckpt > DATASET_DIR/train.rec > error -------
     if args.rec_path is not None:
         rec_path = Path(os.path.expandvars(args.rec_path))
     else:
@@ -325,7 +431,7 @@ def main(argv: list[str] | None = None) -> None:
                 "set DATASET_DIR in .env."
             )
 
-    # ---- resolve val-bins: CLI flag > VAL_BINS env > skip missing ---------
+    # ---- resolve val-bins: CLI/ckpt > VAL_BINS env > skip missing ---------
     if args.val_bins is not None:
         val_bins = args.val_bins
     else:
@@ -343,24 +449,6 @@ def main(argv: list[str] | None = None) -> None:
                 )
                 continue
         resolved_val_bins.append(str(bp))
-
-    run_dir: Path | None = None
-    ckpt_path: Path | None = None
-    if args.resume:
-        p = Path(args.resume)
-        if p.is_dir():
-            run_dir = p.resolve()
-            ckpt_path = run_dir / "checkpoints" / "last_model.pth"
-            if not ckpt_path.exists():
-                raise FileNotFoundError(
-                    f"No se encontró checkpoints/last_model.pth en {run_dir}"
-                )
-        else:
-            ckpt_path = p.resolve()
-            run_dir = ckpt_path.parent.parent.resolve()
-    if run_dir is None:
-        run_dir = next_run_dir(paths.runs, args.run_name, resume=resume)
-    run_dir.mkdir(parents=True, exist_ok=True)
 
     # ---- transforms -------------------------------------------------------
     train_transform = transforms.Compose(
@@ -449,8 +537,7 @@ def main(argv: list[str] | None = None) -> None:
     )
 
     if ckpt_path is not None:
-        start_epoch = trainer.load_checkpoint(ckpt_path)
-        print(f"[resume] checkpoint {ckpt_path} -> start_epoch={start_epoch}")
+        trainer.load_checkpoint(ckpt_path)
 
     completed = trainer.run(config=vars(args))
     print(
@@ -462,5 +549,3 @@ def main(argv: list[str] | None = None) -> None:
 
 if __name__ == "__main__":
     main()
-
-

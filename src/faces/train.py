@@ -34,14 +34,27 @@ from faces.losses import (  # noqa: E402
     BatchHardTripletLoss,
     MagFaceLoss,
 )
-from faces.models import iresnet18, iresnet34, iresnet50, iresnet100  # noqa: E402
+
+from faces.models import (  # noqa: E402
+    fconvnext_nano,
+    fconvnext_small,
+    fconvnext_tiny,
+    iresnet18,
+    iresnet34,
+    iresnet50,
+    iresnet100,
+)
 
 ARCHS = {
     "iresnet18": iresnet18,
     "iresnet34": iresnet34,
     "iresnet50": iresnet50,
     "iresnet100": iresnet100,
+    "fconvnext_nano": fconvnext_nano,
+    "fconvnext_tiny": fconvnext_tiny,
+    "fconvnext_small": fconvnext_small,
 }
+
 
 LOSSES = {
     "arcface": ArcFaceLoss,
@@ -78,6 +91,7 @@ _INHERITED_CKPT_KEYS = (
     "momentum",
     "weight_decay",
     "seed",
+    "warmup_epochs"
 )
 
 
@@ -207,6 +221,13 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, set[s
         default="sgd",
         help="Optimizer.",
     )
+    parser.add_argument(
+        "--warmup-epochs",
+        type=int,
+        default=0,
+        help="Linear warmup epochs before CosineAnnealingLR (default: 0).",
+    )
+
     parser.add_argument("--momentum", type=float, default=0.9, help="SGD momentum.")
     parser.add_argument(
         "--weight-decay", type=float, default=5e-4, help="Weight decay."
@@ -482,11 +503,17 @@ def main(argv: list[str] | None = None) -> None:
         )
 
     # ---- model / loss -----------------------------------------------------
-    model = ARCHS[args.arch](
-        pretrained=args.pretrained,
-        dropout=args.dropout,
-        num_features=args.embedding_size,
-    )
+    model_kwargs = {
+        "dropout": args.dropout,
+        "num_features": args.embedding_size,
+    }
+    if args.arch.startswith("iresnet"):
+        model_kwargs["pretrained"] = args.pretrained
+    elif args.pretrained:
+        warnings.warn(f"--pretrained is not available for {args.arch}; training from scratch.")
+
+    model = ARCHS[args.arch](**model_kwargs)
+
     criterion = build_criterion(
         args.loss, dataset.num_classes, args.embedding_size, args
     )
@@ -497,9 +524,24 @@ def main(argv: list[str] | None = None) -> None:
 
     # ---- optimizer / scheduler -------------------------------------------
     optimizer = build_optimizer(args, model, criterion)
-    scheduler = lr_scheduler.CosineAnnealingLR(
-        optimizer, T_max=args.epochs * len(train_loader)
-    )
+
+    total_steps = args.epochs * len(train_loader)
+    warmup_steps = args.warmup_epochs * len(train_loader)
+
+    if warmup_steps > 0:
+        warmup_scheduler = lr_scheduler.LinearLR(
+            optimizer, start_factor=1e-3, end_factor=1.0, total_iters=warmup_steps
+        )
+        cosine_scheduler = lr_scheduler.CosineAnnealingLR(
+            optimizer, T_max=max(1, total_steps - warmup_steps)
+        )
+        scheduler = lr_scheduler.SequentialLR(
+            optimizer,
+            schedulers=[warmup_scheduler, cosine_scheduler],
+            milestones=[warmup_steps],
+        )
+    else:
+        scheduler = lr_scheduler.CosineAnnealingLR(optimizer, T_max=total_steps)
 
     # ---- validation datasets ---------------------------------------------
     val_datasets: dict[str, FaceVerificationBinDataset] = {}

@@ -27,6 +27,9 @@ class FaceRecordDataset(Dataset):
         self.height = self.reader.height
         self.width = self.reader.width
 
+        # Expose class_ranges delegating to reader.get_class_ranges()
+        self.class_ranges = self.reader.get_class_ranges()
+
     def __len__(self) -> int:
         return self.num_images
 
@@ -36,11 +39,53 @@ class FaceRecordDataset(Dataset):
         header, body = self.reader.read_record(record_idx)
         label = int(header.label)
 
+        if not body:
+            raise ValueError(
+                f"Empty record body at record_idx={record_idx} "
+                f"in {self.rec_path} (header={header!r}). "
+                "Check that num_images/num_classes were computed correctly."
+            )
         img = Image.open(io.BytesIO(body)).convert("RGB")
         if self.transform is not None:
             img = self.transform(img)
 
         return img, label
+
+def get_arcface_loader(
+    dataset: FaceRecordDataset,
+    batch_size: int = 128,
+    num_workers: int = 4,
+    shuffle: bool = True,
+    drop_last: bool = True,
+) -> torch.utils.data.DataLoader:
+    """Helper function to get a PyTorch DataLoader for ArcFace training."""
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_size=batch_size,
+        shuffle=shuffle,
+        num_workers=num_workers,
+        drop_last=drop_last,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+
+def get_triplet_loader(
+    dataset: FaceRecordDataset,
+    p: int = 32,
+    k: int = 4,
+    num_workers: int = 4,
+) -> torch.utils.data.DataLoader:
+    """Helper function to get a PyTorch DataLoader for BatchHard Triplet Loss training using PKSampler."""
+    from .samplers import PKSampler
+    sampler = PKSampler(dataset.class_ranges, p=p, k=k)
+    return torch.utils.data.DataLoader(
+        dataset,
+        batch_sampler=sampler,
+        num_workers=num_workers,
+        pin_memory=torch.cuda.is_available(),
+    )
+
+
 
 
 class FaceVerificationBinDataset(Dataset):

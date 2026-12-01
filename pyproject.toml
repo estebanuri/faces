@@ -10,6 +10,8 @@ dependencies = [
     "pillow>=9.0.0",
     "numpy>=1.22.0",
     "tqdm>=4.70.1",
+    "matplotlib>=3.7.0",
+    "python-dotenv>=1.0.0",
 ]
 
 [build-system]
@@ -18,8 +20,10 @@ build-backend = "setuptools.build_meta"
 
 [tool.setuptools.packages.find]
 where = ["src"]
-include = ["faces_data*"]
+include = ["faces*"]
+
 
 [project.scripts]
-extract-rec = "faces_data.cli:main"
+extract-rec = "faces.data.cli:main"
+train-faces = "faces.train:main"
 

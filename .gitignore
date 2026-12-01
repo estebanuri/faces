@@ -1,0 +1,36 @@
+# Environment (dotenv) - never commit real .env files
+.env
+
+# Virtual environments
+.venv/
+venv/
+.env/
+
+# Python bytecode / cache
+__pycache__/
+*.py[cod]
+*$py.class
+.pytest_cache/
+.coverage
+htmlcov/
+
+# IDE
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# ML / training artifacts (local, do not commit)
+scratch_data/
+runs/
+*.pt
+*.pth
+*.ckpt
+
+# Packaging
+*.egg-info/
+*.egg
+build/
+dist/
+/scratch/

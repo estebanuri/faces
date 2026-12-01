@@ -81,10 +81,10 @@ class IndexedRecordReader:
             rec0_raw = self._read_raw(f_rec, self.offsets_with_eof[0], self.offsets_with_eof[1])
             header0 = parse_ir_header(rec0_raw)
 
+        self.num_images = 0
         self.num_classes = 0
-        if int(header0.label) > 1:
-            self.num_classes = int(header0.id) - int(header0.label) - 1 if header0.id > 0 else 0
 
+        # Leer primero el archivo property (si existe) para obtener num_classes, height, width.
         if os.path.exists(self.property_path):
             with open(self.property_path, "r") as f_prop:
                 prop_line = f_prop.readline().strip()
@@ -98,15 +98,74 @@ class IndexedRecordReader:
         else:
             self.height, self.width = 112, 112
 
-        if self.num_classes == 0 and int(header0.label) > 1:
-            self.num_classes = len(self.offsets) - 1 - (int(header0.label) - 1)
+        # Determinar num_images exactamente.
+        if int(header0.label) > 1:
+            # header0.label > 1 indica el índice 1-based donde empiezan los
+            # registros de metadatos de clases al final del .rec.
+            self.num_images = min(int(header0.label) - 1, len(self.offsets) - 1)
+        elif self.num_classes > 0 and len(self.offsets) - 1 > self.num_classes:
+            # Con num_classes conocido (property) y metadatos al final, restar.
+            self.num_images = len(self.offsets) - 1 - self.num_classes
+        else:
+            # Fallback: búsqueda binaria sobre 1 .. len(self.offsets) - 1 para
+            # encontrar el último registro con imagen real. Los registros de
+            # metadatos de clase al final tienen body vacío (exactamente 32 bytes).
+            lo, hi = 1, len(self.offsets) - 1
+            last_image = 0
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                body_size = self.offsets_with_eof[mid + 1] - self.offsets_with_eof[mid]
+                if body_size > 32:
+                    last_image = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            self.num_images = last_image
 
-        self.num_images = len(self.offsets) - 1 - self.num_classes
-        if self.num_images < 0:
-            self.num_images = len(self.offsets) - 1
+        # Finalmente, si num_classes == 0, deducirlo.
+        if self.num_classes == 0:
+            self.num_classes = max(0, len(self.offsets) - 1 - self.num_images)
 
         self._file_handle: BinaryIO | None = None
         self._file_pid: int = -1
+
+    def get_class_ranges(self) -> dict[int, tuple[int, int]]:
+        """Read identity queue at the end of the .rec or fallback to scanning headers.
+        Returns {class_id: (start_idx, end_idx)} in 0-based dataset sample indices [start, end).
+        """
+        class_ranges = {}
+        if self.num_classes > 0:
+            try:
+                for cls_idx in range(self.num_classes):
+                    rec_idx = self.num_images + 1 + cls_idx
+                    if rec_idx < len(self.offsets):
+                        header, _ = self.read_record(rec_idx)
+                        class_id = int(header.label)
+                        start_img_idx_1based = int(header.id)
+                        end_img_idx_1based = int(header.id2)
+                        start_0based = start_img_idx_1based - 1
+                        end_0based = end_img_idx_1based - 1  # inclusive record index converted to exclusive end index
+                        if start_0based < end_0based:
+                            class_ranges[class_id] = (start_0based, end_0based)
+            except Exception:
+                class_ranges = {}
+
+        if not class_ranges:
+            for i in range(1, self.num_images + 1):
+                try:
+                    header, _ = self.read_record(i)
+                    lbl = int(header.label)
+                    sample_idx = i - 1
+                    if lbl not in class_ranges:
+                        class_ranges[lbl] = [sample_idx, sample_idx + 1]
+                    else:
+                        class_ranges[lbl][1] = sample_idx + 1
+                except Exception:
+                    continue
+            class_ranges = {k: tuple(v) for k, v in class_ranges.items()}
+
+        return class_ranges
+
 
     def _get_file(self) -> BinaryIO:
         pid = os.getpid()
@@ -169,6 +228,15 @@ class IndexedRecordReader:
 
     def __del__(self):
         self.close()
+
+    def __getstate__(self):
+        state = self.__dict__.copy()
+        state["_file_handle"] = None
+        state["_file_pid"] = -1
+        return state
+
+    def __setstate__(self, state):
+        self.__dict__.update(state)
 
 
 class IndexedRecordWriter:

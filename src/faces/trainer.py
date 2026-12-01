@@ -1,0 +1,344 @@
+"""FaceTrainer: robust face-recognition training loop.
+
+Features
+--------
+* Idempotent runs (``run_dir`` can be resumed).
+* Atomic checkpoints (temp file + ``os.replace``) for ``last_model.pth`` and
+  ``best_model.pth``.
+* Mixed precision (AMP) with automatic ``bf16``/``fp16`` selection on CUDA;
+  disabled on CPU/MPS by default.
+* Optional debug mode that caps the number of batches per epoch.
+* ``AdaFaceLoss``-friendly: ``criterion.train()`` is called so its EMA buffers
+  (``batch_mean``/``batch_std``) only update while ``self.training`` is True.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import tempfile
+from contextlib import nullcontext
+from pathlib import Path
+from typing import Any
+
+import torch
+import torch.nn as nn
+from torch.amp import GradScaler, autocast
+from tqdm import tqdm
+
+from faces.reporting import append_history_csv, load_history_csv, plot_history, write_run_report
+from faces.evaluation import evaluate_verification_bin
+
+
+class Trainer:
+    """Standard supervised training loop for face-recognition backbones."""
+
+    def __init__(
+        self,
+        model: nn.Module,
+        train_loader: torch.utils.data.DataLoader,
+        val_datasets: dict[str, Any],
+        criterion: nn.Module,
+        optimizer: torch.optim.Optimizer,
+        scheduler: torch.optim.lr_scheduler._LRScheduler | None,
+        device: str | torch.device,
+        run_dir: str | os.PathLike[str],
+        epochs: int,
+        mixed_precision: str | None = None,
+        eval_every: int = 1,
+        val_batch_size: int = 128,
+        num_workers: int = 2,
+        debug_batches: int = 0,
+        scheduler_step_per_batch: bool = True,
+    ) -> None:
+        self.device = torch.device(device)
+        self.model = model.to(self.device)
+        self.criterion = criterion.to(self.device)
+        self.train_loader = train_loader
+        self.val_datasets = dict(val_datasets)
+        self.optimizer = optimizer
+        self.scheduler = scheduler
+        self.run_dir = Path(run_dir)
+        self.epochs = int(epochs)
+        self.eval_every = max(1, int(eval_every))
+        self.val_batch_size = int(val_batch_size)
+        self.num_workers = int(num_workers)
+        self.debug_batches = int(debug_batches)
+        self.scheduler_step_per_batch = bool(scheduler_step_per_batch)
+
+        self.checkpoints_dir = self.run_dir / "checkpoints"
+        self.checkpoints_dir.mkdir(parents=True, exist_ok=True)
+
+        # ---- mixed precision resolution -----------------------------------
+        self.amp_enabled = False
+        self.amp_dtype: torch.dtype | None = None
+        self.scaler: GradScaler | None = None
+
+        if mixed_precision is not None:
+            mp = str(mixed_precision).lower()
+            if mp == "auto":
+                # AMP only on CUDA; CPU/MPS run in fp32 (fp16 on CPU emulates
+                # float32 and GradScaler can warn/fail on some ops).
+                if self.device.type == "cuda":
+                    if torch.cuda.is_bf16_supported():
+                        self.amp_dtype = torch.bfloat16
+                    else:
+                        self.amp_dtype = torch.float16
+                    self.amp_enabled = True
+                    if self.amp_dtype == torch.float16:
+                        self.scaler = GradScaler(device_type=self.device.type)
+            elif mp in ("bf16", "fp16"):
+                self.amp_enabled = True
+                self.amp_dtype = torch.bfloat16 if mp == "bf16" else torch.float16
+                if self.amp_dtype == torch.float16:
+                    self.scaler = GradScaler(device_type=self.device.type)
+            else:
+                raise ValueError(
+                    "mixed_precision must be None, 'auto', 'bf16' or 'fp16', "
+                    f"got {mixed_precision!r}"
+                )
+
+        # ---- training state -----------------------------------------------
+        self.best_mean_acc = -1.0
+        self.start_epoch = 1
+        self.history: dict[str, list] = {}
+        self.config: dict | None = None
+
+    # ------------------------------------------------------------------ train
+    def _train_one_epoch(self, epoch: int) -> dict[str, float]:
+        self.model.train()
+        self.criterion.train()
+
+        device = self.device
+        use_cuda = device.type == "cuda"
+        scaler = self.scaler
+        use_amp = self.amp_enabled
+        dtype = self.amp_dtype
+        step_per_batch = self.scheduler_step_per_batch
+
+        total_loss = 0.0
+        total_count = 0
+
+        pbar = tqdm(
+            self.train_loader,
+            desc=f"Epoch {epoch}/{self.epochs} [train]",
+            leave=False,
+            dynamic_ncols=True,
+        )
+        for batch_idx, (images, labels) in enumerate(pbar):
+            if self.debug_batches > 0 and batch_idx >= self.debug_batches:
+                break
+
+            images = images.to(device, non_blocking=use_cuda)
+            labels = labels.to(device, non_blocking=use_cuda)
+
+            self.optimizer.zero_grad(set_to_none=True)
+
+            ctx = autocast(device_type=device.type, dtype=dtype) if use_amp else nullcontext()
+            with ctx:
+                embeddings = self.model(images)
+                # angular losses (acos/pow/exp) are numerically safer in fp32
+                loss = self.criterion(embeddings.float(), labels)
+
+            if scaler is not None:
+                scaler.scale(loss).backward()
+                scaler.step(self.optimizer)
+                scaler.update()
+            else:
+                loss.backward()
+                self.optimizer.step()
+
+            if step_per_batch and self.scheduler is not None:
+                self.scheduler.step()
+
+            batch_size = images.size(0)
+            total_loss += float(loss.item()) * batch_size
+            total_count += batch_size
+            pbar.set_postfix(loss=f"{float(loss.item()):.4f}")
+
+        avg_loss = total_loss / max(1, total_count)
+        return {"train_loss": avg_loss}
+
+    # ------------------------------------------------------------------ valid
+    @torch.no_grad()
+    def _validate(self) -> dict[str, float]:
+        if not self.val_datasets:
+            return {}
+
+        self.model.eval()
+        results: dict[str, float] = {}
+
+        for name, ds in self.val_datasets.items():
+            res = evaluate_verification_bin(
+                self.model,
+                ds,
+                self.device,
+                batch_size=self.val_batch_size,
+                num_workers=self.num_workers,
+                use_flip=True,
+            )
+            results[f"valid_{name}"] = float(res["acc"])
+
+        if results:
+            results["valid_mean_acc"] = float(sum(results.values()) / len(results))
+        return results
+
+    # ------------------------------------------------------ checkpoints / io
+    def _current_lr(self) -> float | None:
+        if self.optimizer is None:
+            return None
+        return self.optimizer.param_groups[0].get("lr")
+
+    def _save_checkpoint(self, path: str | os.PathLike[str], epoch: int) -> None:
+        """Atomic checkpoint save (temp file in same dir + os.replace)."""
+        payload: dict[str, Any] = {
+            "epoch": int(epoch),
+            "model_state_dict": self.model.state_dict(),
+            "criterion_state_dict": self.criterion.state_dict(),
+            "optimizer_state_dict": self.optimizer.state_dict(),
+            "scheduler_state_dict": (
+                self.scheduler.state_dict() if self.scheduler is not None else None
+            ),
+            "best_mean_acc": self.best_mean_acc,
+            "history": dict(self.history),
+            "config": self.config,
+        }
+
+        path = Path(path)
+        path.parent.mkdir(parents=True, exist_ok=True)
+
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".tmp_", suffix=".pth")
+        os.close(fd)
+        try:
+            torch.save(payload, tmp_name)
+            os.replace(tmp_name, path)
+        except Exception:
+            try:
+                os.unlink(tmp_name)
+            except OSError:
+                pass
+            raise
+
+    def load_checkpoint(self, ckpt_path: str | os.PathLike[str]) -> int:
+        """Restore model/criterion/optimizer/scheduler state from a checkpoint.
+
+        The criterion is loaded with ``strict=False`` (and a shape-matching
+        fallback) so a run can be resumed even if the loss class changed.
+
+        Returns
+        -------
+        int
+            ``epoch + 1`` stored in the checkpoint, to be used as
+            ``start_epoch``.
+        """
+        ckpt_path = Path(ckpt_path)
+        ckpt = torch.load(ckpt_path, map_location=self.device, weights_only=False)
+
+        # backbone
+        self.model.load_state_dict(ckpt["model_state_dict"], strict=True)
+
+        # criterion: strict=False + shape-matching fallback (loss may differ)
+        crit_state = ckpt.get("criterion_state_dict")
+        if crit_state is not None:
+            try:
+                self.criterion.load_state_dict(crit_state, strict=False)
+            except Exception:
+                own = self.criterion.state_dict()
+                filtered = {
+                    k: v
+                    for k, v in crit_state.items()
+                    if k in own and own[k].shape == v.shape
+                }
+                self.criterion.load_state_dict(filtered, strict=False)
+
+        # optimizer / scheduler
+        opt_state = ckpt.get("optimizer_state_dict")
+        if opt_state is not None:
+            self.optimizer.load_state_dict(opt_state)
+        if self.scheduler is not None:
+            sch_state = ckpt.get("scheduler_state_dict")
+            if sch_state is not None:
+                self.scheduler.load_state_dict(sch_state)
+
+        self.best_mean_acc = float(ckpt.get("best_mean_acc", -1.0))
+
+        # history: prefer the checkpoint payload, fall back to history.csv
+        history = ckpt.get("history")
+        if history is None:
+            history = load_history_csv(self.run_dir)
+        self.history = dict(history) if history else {}
+
+        start_epoch = int(ckpt.get("epoch", 0)) + 1
+        self.start_epoch = start_epoch
+        return start_epoch
+
+    # -------------------------------------------------------------------- run
+    def run(self, config: dict | None = None) -> dict[str, Any]:
+        """Execute the full training loop.
+
+        Parameters
+        ----------
+        config:
+            Optional configuration dict stored in each checkpoint and written to
+            the run report (e.g. ``vars(args)`` from the CLI).
+        """
+        self.config = config
+        self.run_dir.mkdir(parents=True, exist_ok=True)
+
+        try:
+            write_run_report(self.run_dir, config or {}, model=self.model, criterion=self.criterion)
+        except Exception:
+            # reporting must never break training
+            pass
+
+        last_completed_epoch = self.start_epoch - 1
+
+        try:
+            for epoch in range(self.start_epoch, self.epochs + 1):
+                train_metrics = self._train_one_epoch(epoch)
+
+                do_validation = (epoch % self.eval_every == 0) or (epoch == self.epochs)
+                valid_metrics = self._validate() if do_validation else {}
+
+                row: dict[str, Any] = {"epoch": epoch, "lr": self._current_lr()}
+                row.update(train_metrics)
+                row.update(valid_metrics)
+
+                append_history_csv(self.run_dir, row)
+                for key, value in row.items():
+                    self.history.setdefault(key, []).append(value)
+
+                mean_acc = valid_metrics.get("valid_mean_acc")
+                if mean_acc is not None and mean_acc > self.best_mean_acc:
+                    self.best_mean_acc = float(mean_acc)
+                    self._save_checkpoint(
+                        self.checkpoints_dir / "best_model.pth", epoch
+                    )
+
+                self._save_checkpoint(self.checkpoints_dir / "last_model.pth", epoch)
+                last_completed_epoch = epoch
+
+        except KeyboardInterrupt:
+            # keep a checkpoint of the last completed epoch before re-raising
+            if last_completed_epoch >= self.start_epoch:
+                self._save_checkpoint(
+                    self.checkpoints_dir / "last_model.pth", last_completed_epoch
+                )
+            raise
+
+        final_epoch = last_completed_epoch
+        completed = {
+            "status": "completed",
+            "final_epoch": int(final_epoch),
+            "best_mean_acc": float(self.best_mean_acc),
+        }
+        (self.run_dir / "completed.json").write_text(
+            json.dumps(completed, indent=2), encoding="utf-8"
+        )
+
+        try:
+            plot_history(self.run_dir, self.history)
+        except Exception:
+            pass
+
+        return completed

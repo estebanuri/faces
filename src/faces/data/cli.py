@@ -3,12 +3,17 @@
 
 import argparse
 import os
-from faces_data import extract_subset
+from dotenv import load_dotenv
+
+from .subset import extract_subset
 
 
 def parse_args():
-    default_out = os.path.join(
-        "/scratch", os.environ.get("USER", "user"), "faces/datasets/faces_emore"
+    default_out = os.path.expandvars(
+        os.environ.get(
+            "DATASET_DIR",
+            "/scratch/$USER/face/faces_emore",
+        )
     )
     parser = argparse.ArgumentParser(
         description="Extract an InsightFace-equivalent subset from a RecordIO dataset."
@@ -50,6 +55,9 @@ def parse_args():
 
 
 def main():
+    # Load .env (if present) before parsing args so env vars are available for
+    # defaults. Existing exported shell/Slurm variables take precedence.
+    load_dotenv(override=False)
     args = parse_args()
     extract_subset(
         rec_path=args.rec_path,

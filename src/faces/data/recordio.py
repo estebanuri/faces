@@ -96,20 +96,30 @@ class IndexedRecordReader:
         else:
             self.height, self.width = 112, 112
 
-        # Determinar num_images exactamente mediante búsqueda binaria sobre los
-        # tamaños de registro: las imágenes reales tienen payload JPEG (> 32 bytes),
-        # mientras que los registros de metadatos de clase al final tienen body
-        # vacío (exactamente 32 bytes).
+        # Determinar num_images exactamente mediante búsqueda binaria:
+        # los registros de imagen tienen payload JPEG (\xff\xd8\xff) o PNG (\x89PNG),
+        # mientras que los registros de metadatos de clase al final no.
         lo, hi = 1, len(self.offsets) - 1
         last_image = 0
-        while lo <= hi:
-            mid = (lo + hi) // 2
-            body_size = self.offsets_with_eof[mid + 1] - self.offsets_with_eof[mid]
-            if body_size > 32:
-                last_image = mid
-                lo = mid + 1
-            else:
-                hi = mid - 1
+        with open(self.rec_path, "rb") as f_rec:
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                start = self.offsets_with_eof[mid]
+                end = self.offsets_with_eof[mid + 1]
+                if end - start > 32:
+                    raw_head = self._read_raw(f_rec, start, min(end, start + 40))
+                    _, lrec = struct.unpack("II", raw_head[:8])
+                    cf = (lrec >> 29) & 7
+                    magic_bytes = raw_head[32:36] if cf == 0 else raw_head[36:40]
+                    is_img = magic_bytes.startswith(b"\xff\xd8\xff") or magic_bytes.startswith(b"\x89PNG")
+                else:
+                    is_img = False
+
+                if is_img:
+                    last_image = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
         self.num_images = last_image
 
         # Finalmente, si num_classes == 0, deducirlo.

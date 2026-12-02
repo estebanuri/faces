@@ -30,23 +30,22 @@ and IResNet (Deng et al., 2019):
 4. Activation (REJECTED GELU -> ADOPTED PReLU by default):
    GELU/SiLU saturate large negative activations toward zero; PReLU learns a per-channel
    negative slope, preserving subtle shading/texture cues prior to hypersphere projection.
-5. Output Head (REJECTED Global Average Pooling -> ADOPTED IResNet spatial head):
-   GAP discards fixed spatial correspondence of eyes, nose, and mouth. We retain the
-   7x7 spatial grid via: BN2d -> Dropout(0.4) -> Flatten -> Linear(C_final*7*7, 512) -> BN1d.
+5. Output Head (ADOPTED LoRaLin low-rank spatial projection, default rank=128):
+   GAP discards fixed spatial correspondence of eyes, nose, and mouth. Instead of an
+   expensive dense Linear(C_final*49, 512) (12.85M params), we use LoRaLin
+   (Linear(C_final*49, r) -> Linear(r, 512), following EdgeFace), preserving the
+   7x7 spatial grid while cutting head parameters by ~75% (to 3.28M at r=128).
+   Pass head_rank=None to revert to a full-rank dense Linear layer.
 
-[PARAMETER COMPARISON vs. IResNet (512-D embedding, 112x112 input)]
-Because the spatial head flattens a 7x7 feature map into a 512-D embedding
-(Linear(C_final * 49, 512)), the head accounts for a large fraction of total parameters:
-
-  Model               | Backbone Params | Spatial Head Params | Total Params
-  --------------------+-----------------+---------------------+-------------
-  fconvnext_nano      |     ~1.3M       |  384*49*512 = 9.63M |   ~10.9M
-  fconvnext_tiny      |     ~3.2M       |  512*49*512 = 12.84M|   ~16.0M
-  fconvnext_small     |     ~9.8M       |  768*49*512 = 19.27M|   ~29.1M
-  --------------------+-----------------+---------------------+-------------
-  iresnet18           |    ~11.1M       |  512*49*512 = 12.84M|   ~24.0M
-  iresnet34           |    ~21.3M       |  512*49*512 = 12.84M|   ~34.1M
-  iresnet50           |    ~30.8M       |  512*49*512 = 12.84M|   ~43.6M
+[PARAMETER COMPARISON (512-D embedding, 112x112 input)]
+  Model                    | Backbone | Head (r=128) | Total (r=128) | Total (Dense)
+  -------------------------+----------+--------------+---------------+--------------
+  fconvnext_nano           |  ~1.3M   |    ~2.47M    |    ~3.8M      |    ~10.9M
+  fconvnext_tiny           |  ~3.2M   |    ~3.28M    |    ~6.5M      |    ~16.0M
+  fconvnext_small          |  ~9.8M   |    ~4.89M    |   ~14.7M      |    ~29.1M
+  -------------------------+----------+--------------+---------------+--------------
+  iresnet18 (dense head)   | ~11.1M   |      —       |      —        |    ~24.0M
+  iresnet34 (dense head)   | ~21.3M   |      —       |      —        |    ~34.1M
 """
 
 from __future__ import annotations
@@ -89,6 +88,51 @@ def _make_activation(
     if act_type == "silu":
         return nn.SiLU(inplace=True)
     raise ValueError(f"Unsupported act_type: {act_type}")
+
+
+class LoRaLin(nn.Module):
+    """
+    Low-Rank Linear projection (EdgeFace-style): y = W2(W1(x)).
+
+    Factorizes a dense (in_features -> out_features) matrix into two thin matrices
+    with bottleneck rank `r` and no intermediate nonlinearity, preserving full 7x7
+    spatial correspondence while reducing parameter count by ~75% (for r=128).
+    """
+
+    def __init__(
+        self,
+        in_features: int,
+        out_features: int,
+        rank: int = 128,
+        bias: bool = False,
+    ) -> None:
+        super().__init__()
+        if rank <= 0:
+            raise ValueError(f"LoRaLin rank must be positive, got {rank}")
+        self.in_features = in_features
+        self.out_features = out_features
+        self.rank = rank
+
+        self.proj_down = nn.Linear(in_features, rank, bias=False)
+        self.proj_up = nn.Linear(rank, out_features, bias=bias)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return self.proj_up(self.proj_down(x))
+
+    @torch.no_grad()
+    def fuse(self) -> nn.Linear:
+        """Collapse W2 @ W1 into a single dense nn.Linear for zero-overhead inference."""
+        fused = nn.Linear(
+            self.in_features,
+            self.out_features,
+            bias=self.proj_up.bias is not None,
+            device=self.proj_down.weight.device,
+            dtype=self.proj_down.weight.dtype,
+        )
+        fused.weight.copy_(self.proj_up.weight @ self.proj_down.weight)
+        if self.proj_up.bias is not None:
+            fused.bias.copy_(self.proj_up.bias)
+        return fused
 
 
 class FaceConvNeXtBlock(nn.Module):
@@ -165,7 +209,7 @@ class FaceConvNeXt(nn.Module):
       Stage 3: (B, C2,   14,  14)  [k=5]
       Down 4:  (B, C3,    7,   7)  [Conv 3x3 s=2 + BN]
       Stage 4: (B, C3,    7,   7)  [k=7] -> full-face receptive field on 7x7 grid
-      Head:    (B, num_features)   [BN2d -> Dropout -> Flatten -> Linear -> BN1d]
+      Head:    (B, num_features)   [BN2d -> Dropout -> Flatten -> LoRaLin/Linear -> BN1d]
     """
 
     def __init__(
@@ -179,6 +223,7 @@ class FaceConvNeXt(nn.Module):
         layer_scale_init_value: float = 1e-6,
         act_type: Literal["prelu", "gelu", "silu"] = "prelu",
         input_size: int = 112,
+        head_rank: int | None = 128,
     ) -> None:
         super().__init__()
         if not (len(depths) == len(dims) == len(kernels) == 4):
@@ -187,6 +232,7 @@ class FaceConvNeXt(nn.Module):
             raise ValueError(f"input_size must be divisible by 16, got: {input_size}")
 
         self.num_features = num_features
+        self.head_rank = head_rank
         feat_spatial = input_size // 16  # 112 // 16 = 7
 
         # 1. IResNet-style stem at full 112x112 resolution
@@ -237,13 +283,18 @@ class FaceConvNeXt(nn.Module):
             self.stages.append(nn.Sequential(*blocks))
             block_cursor += depths[stage_idx]
 
-        # 4. IResNet-style spatial head (preserves fixed 7x7 facial landmark layout)
+        # 4. Spatial head (LoRaLin low-rank by default, or dense Linear if head_rank=None)
         flat_dim = dims[-1] * feat_spatial * feat_spatial
+        if head_rank is not None:
+            proj: nn.Module = LoRaLin(flat_dim, num_features, rank=head_rank, bias=False)
+        else:
+            proj = nn.Linear(flat_dim, num_features, bias=False)
+
         self.head = nn.Sequential(
             nn.BatchNorm2d(dims[-1], eps=1e-5),
             nn.Dropout(p=dropout, inplace=True) if dropout > 0.0 else nn.Identity(),
             nn.Flatten(),
-            nn.Linear(flat_dim, num_features, bias=False),
+            proj,
             nn.BatchNorm1d(num_features, eps=2e-5),
         )
 
@@ -274,13 +325,15 @@ class FaceConvNeXt(nn.Module):
         return x
 
 
-def fconvnext_nano(num_features: int = 512, **kwargs) -> FaceConvNeXt:
+def fconvnext_nano(
+    num_features: int = 512, head_rank: int | None = 128, **kwargs
+) -> FaceConvNeXt:
     """
     FaceConvNeXt-Nano:
       - Depths:   [2, 2, 4, 2]
       - Channels: [48, 96, 192, 384]
       - Kernels:  [3, 3, 5, 7]
-      - Params:   ~10.9M total (~1.3M backbone + ~9.6M spatial head)
+      - Params:   ~3.8M total with head_rank=128 (~1.3M backbone + ~2.5M LoRaLin head)
     """
     kwargs.setdefault("drop_path_rate", 0.05)
     return FaceConvNeXt(
@@ -288,17 +341,20 @@ def fconvnext_nano(num_features: int = 512, **kwargs) -> FaceConvNeXt:
         depths=(2, 2, 4, 2),
         dims=(48, 96, 192, 384),
         kernels=(3, 3, 5, 7),
+        head_rank=head_rank,
         **kwargs,
     )
 
 
-def fconvnext_tiny(num_features: int = 512, **kwargs) -> FaceConvNeXt:
+def fconvnext_tiny(
+    num_features: int = 512, head_rank: int | None = 128, **kwargs
+) -> FaceConvNeXt:
     """
     FaceConvNeXt-Tiny (primary benchmark candidate against IResNet18):
       - Depths:   [2, 2, 6, 2]
       - Channels: [64, 128, 256, 512]
       - Kernels:  [3, 3, 5, 7]
-      - Params:   ~16.0M total (~3.2M backbone + ~12.8M spatial head)
+      - Params:   ~6.5M total with head_rank=128 (~3.2M backbone + ~3.3M LoRaLin head)
     """
     kwargs.setdefault("drop_path_rate", 0.1)
     return FaceConvNeXt(
@@ -306,17 +362,20 @@ def fconvnext_tiny(num_features: int = 512, **kwargs) -> FaceConvNeXt:
         depths=(2, 2, 6, 2),
         dims=(64, 128, 256, 512),
         kernels=(3, 3, 5, 7),
+        head_rank=head_rank,
         **kwargs,
     )
 
 
-def fconvnext_small(num_features: int = 512, **kwargs) -> FaceConvNeXt:
+def fconvnext_small(
+    num_features: int = 512, head_rank: int | None = 128, **kwargs
+) -> FaceConvNeXt:
     """
-    FaceConvNeXt-Small (higher capacity, comparable in total params to IResNet18/34):
+    FaceConvNeXt-Small:
       - Depths:   [3, 3, 9, 3]
       - Channels: [96, 192, 384, 768]
       - Kernels:  [3, 3, 5, 7]
-      - Params:   ~29.1M total (~9.8M backbone + ~19.3M spatial head)
+      - Params:   ~14.7M total with head_rank=128 (~9.8M backbone + ~4.9M LoRaLin head)
     """
     kwargs.setdefault("drop_path_rate", 0.15)
     return FaceConvNeXt(
@@ -324,5 +383,6 @@ def fconvnext_small(num_features: int = 512, **kwargs) -> FaceConvNeXt:
         depths=(3, 3, 9, 3),
         dims=(96, 192, 384, 768),
         kernels=(3, 3, 5, 7),
+        head_rank=head_rank,
         **kwargs,
     )

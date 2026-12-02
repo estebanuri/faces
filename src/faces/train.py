@@ -66,7 +66,7 @@ LOSSES = {
 _LATEST_SENTINEL = "__latest__"
 
 # Claves estructurales que definen los pesos del checkpoint y NO pueden cambiar al reanudar.
-_LOCKED_CKPT_KEYS = ("arch", "embedding_size", "loss")
+_LOCKED_CKPT_KEYS = ("arch", "embedding_size", "loss", "head_rank")
 
 # Claves que se heredan del checkpoint al reanudar si el usuario no las pasó por CLI.
 _INHERITED_CKPT_KEYS = (
@@ -91,7 +91,8 @@ _INHERITED_CKPT_KEYS = (
     "momentum",
     "weight_decay",
     "seed",
-    "warmup_epochs"
+    "warmup_epochs",
+    "head_rank",
 )
 
 
@@ -152,6 +153,12 @@ def parse_args(argv: list[str] | None = None) -> tuple[argparse.Namespace, set[s
         choices=list(ARCHS),
         default="iresnet18",
         help="Backbone architecture.",
+    )
+    parser.add_argument(
+        "--head-rank",
+        type=int,
+        default=128,
+        help="LoRaLin bottleneck rank for FaceConvNeXt head (0 = dense Linear).",
     )
     parser.add_argument(
         "--pretrained",
@@ -525,8 +532,10 @@ def main(argv: list[str] | None = None) -> None:
     }
     if args.arch.startswith("iresnet"):
         model_kwargs["pretrained"] = args.pretrained
-    elif args.pretrained:
-        warnings.warn(f"--pretrained is not available for {args.arch}; training from scratch.")
+    else:
+        if args.pretrained:
+            warnings.warn(f"--pretrained is not available for {args.arch}; training from scratch.")
+        model_kwargs["head_rank"] = None if args.head_rank <= 0 else args.head_rank
 
     model = ARCHS[args.arch](**model_kwargs)
 
